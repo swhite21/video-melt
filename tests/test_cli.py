@@ -1,0 +1,39 @@
+import cv2
+import numpy as np
+import soundfile as sf
+
+from video_melt.cli import main
+from video_melt.synthetic import synthetic_frame
+
+
+def _write_video(path, n=40, fps=10, size=(160, 120)):
+    w = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), fps, size)
+    for i in range(n):
+        g = (synthetic_frame(i / fps, size[0], size[1]) * 255).astype(np.uint8)
+        w.write(cv2.cvtColor(g, cv2.COLOR_GRAY2BGR))
+    w.release()
+
+
+def test_cli_encode_decode(tmp_path):
+    vid = tmp_path / "in.mp4"
+    _write_video(vid)
+    wav = tmp_path / "out.wav"
+    assert main(["encode", str(vid), "-o", str(wav), "--preset", "cassette-lofi"]) == 0
+    x, sr = sf.read(wav)
+    assert sr == 44100 and len(x) > sr * 3
+    out = tmp_path / "out.mp4"
+    frames = tmp_path / "frames"
+    assert main(["decode", str(wav), "-o", str(out), "--preset", "cassette-lofi", "--frames-dir", str(frames)]) == 0
+    assert out.exists() and out.stat().st_size > 0
+    pngs = sorted(frames.glob("*.png"))
+    # 4 s of source at ~2.25 fps -> ~9 frames
+    assert 7 <= len(pngs) <= 11
+    cap = cv2.VideoCapture(str(out))
+    assert cap.isOpened() and cap.read()[0]
+
+
+def test_cli_synthetic_source(tmp_path):
+    wav = tmp_path / "s.wav"
+    assert main(["encode", "synthetic", "-o", str(wav), "--preset", "clean-fast", "--max-frames", "5"]) == 0
+    assert main(["decode", str(wav), "--preset", "clean-fast", "--frames-dir", str(tmp_path / "f")]) == 0
+    assert len(list((tmp_path / "f").glob("*.png"))) == 5
