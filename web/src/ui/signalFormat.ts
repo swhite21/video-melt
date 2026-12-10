@@ -1,0 +1,103 @@
+// Sidebar: the signal format shared by encode, decode and live (preset + overrides).
+import type { AppState } from "../state";
+import { FORMAT_FIELDS, type FormatField } from "../types";
+import { button, clear, h, numberInput, readNumber, select } from "./dom";
+
+const LABELS: Record<FormatField, [string, string]> = {
+  width: ["Width", "px"],
+  height: ["Height", "lines"],
+  sample_rate: ["Sample rate", "Hz (encode)"],
+  pixel_rate: ["Pixel rate", "px/s"],
+  f_vsync: ["Frame sync", "Hz"],
+  f_hsync: ["Line sync", "Hz"],
+  f_black: ["Black", "Hz"],
+  f_white: ["White", "Hz"],
+};
+
+export function signalFormatPanel(state: AppState): HTMLElement {
+  const presetSel = select(
+    state.presets.map((p) => ({ value: p.name, label: p.name })),
+    state.format.preset,
+    (v) => state.setFormat({ preset: v, overrides: {} }),
+  );
+  const presetDesc = h("p", { class: "muted small" });
+  const summary = h("div", { class: "format-summary" });
+  const error = h("p", { class: "error", hidden: true });
+  const cli = h("code", { class: "cli" });
+
+  const inputs = {} as Record<FormatField, HTMLInputElement>;
+  const grid = h("div", { class: "format-grid" });
+  for (const k of FORMAT_FIELDS) {
+    const i = numberInput(null, { min: 0, step: "any", "aria-label": LABELS[k][0] });
+    i.addEventListener("change", () => {
+      const overrides = { ...state.format.overrides };
+      const v = readNumber(i);
+      if (v === null || v === state.preset().config[k]) delete overrides[k];
+      else overrides[k] = v;
+      state.setFormat({ preset: state.format.preset, overrides });
+    });
+    inputs[k] = i;
+    grid.append(h("label", { class: "field compact" }, h("span", { class: "field-label" }, LABELS[k][0]), i, h("small", null, LABELS[k][1])));
+  }
+  const reset = button("Reset to preset", () => state.setFormat({ preset: state.format.preset, overrides: {} }), "link");
+
+  const details = h("details", { class: "advanced" }, h("summary", null, "Advanced"), grid, reset);
+
+  const render = () => {
+    presetSel.value = state.format.preset;
+    const p = state.preset();
+    presetDesc.textContent = PRESET_NOTES[p.name] ?? "";
+    for (const k of FORMAT_FIELDS) {
+      const ov = state.format.overrides[k];
+      inputs[k].placeholder = String(p.config[k]);
+      inputs[k].value = ov === undefined ? "" : String(ov);
+      inputs[k].classList.toggle("changed", ov !== undefined);
+    }
+    if (Object.keys(state.format.overrides).length) details.open = true;
+    clear(summary);
+    if (state.info && !state.formatError) {
+      const c = state.info.config;
+      summary.append(
+        stat(`${c.width}×${c.height}`, "picture"),
+        stat(`${c.t_frame.toFixed(2)} s`, "per frame"),
+        stat(`${c.realtime_fps.toFixed(2)}`, "fps"),
+        stat(`${(c.sample_rate / 1000).toFixed(1)} kHz`, "sample rate"),
+        stat(`${(c.f_vsync / 1000).toFixed(1)}–${(c.f_white / 1000).toFixed(1)} kHz`, "band"),
+      );
+    }
+    error.hidden = !state.formatError;
+    error.textContent = state.formatError ?? "";
+    cli.textContent = state.cliFlags();
+  };
+  state.addEventListener("format", render);
+  render();
+
+  return h(
+    "section",
+    { class: "panel format", "aria-labelledby": "fmt-title" },
+    h("h2", { id: "fmt-title" }, "Signal format"),
+    h("label", { class: "field" }, h("span", { class: "field-label" }, "Preset"), presetSel),
+    presetDesc,
+    summary,
+    error,
+    details,
+    h(
+      "p",
+      { class: "note" },
+      "Encode and decode must use the same format. WAVs saved here remember it; after a DAW or tape round trip, pick the same preset again.",
+    ),
+    h("div", { class: "muted small" }, "CLI equivalent: ", cli),
+  );
+}
+
+function stat(value: string, label: string) {
+  return h("div", { class: "stat" }, h("strong", null, value), h("span", null, label));
+}
+
+const PRESET_NOTES: Record<string, string> = {
+  cassette: "Survives a cassette deck: energy between ~0.5 and 7 kHz.",
+  "cassette-lofi": "Smaller, faster frames for cassette.",
+  clean: "Clean digital path (DAW, lossless file). Turns to noise on tape.",
+  "clean-fast": "Small, fast picture for a clean digital path.",
+  "clean-hires": "Bigger picture, ~1 s per frame. Clean path only.",
+};

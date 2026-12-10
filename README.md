@@ -15,11 +15,39 @@ a sync tone, so the decoder can find its place again after tape speed drift,
 wow and flutter, or dropouts. Timing errors show up as warped images instead
 of a total loss of picture.
 
-> Status: Python proof of concept (`poc/python-fm-raster`). Grayscale only.
-> The signal core is pure numpy so it can be ported to the browser
-> (AudioWorklet + WebGL) later.
+> Status: grayscale only. There are two front ends over one signal format:
+> a **web app** (Rust compiled to WebAssembly, WebGL display) and the original
+> **Python CLI**. The Python code is the reference implementation. The Rust
+> port is tested against it.
 
-## Install
+## Web app (no install)
+
+**Open <https://swhite21.github.io/video-melt/>.** Everything runs locally in
+your browser. Nothing is uploaded.
+
+1. **Encode:** pick a video file, your webcam, or the built-in test clip, then
+   download the FM audio as a WAV.
+2. **Mangle:** run the audio through the tape simulator (wow, flutter, hiss,
+   dropouts, saturation), or take the WAV through a DAW or a cassette deck and
+   load the result back in.
+3. **Decode:** turn the audio back into video and play it in sync with the
+   sound. Export it as a video with audio (MP4 or WebM, depending on the
+   browser) or as PNG frames.
+4. **Live:** webcam → audio out and audio in → live picture, in real time.
+   Use it to loop the signal through pedals or a tape deck. With *Internal
+   loopback* on you can try it without any hardware.
+
+The **Signal format** panel on the left (preset plus advanced overrides) is
+the same as the CLI's `--preset`/`--width`/... options, and it shows the
+equivalent CLI flags. WAVs made in the web app also store the format, so
+loading one in Decode sets the format automatically. WAVs from the CLI and
+the web app work in either tool.
+
+Needs a current Chrome, Edge, Firefox or Safari (WebAssembly, WebGL2, Web
+Audio). The webcam and live audio need the page served over https, which
+GitHub Pages does.
+
+## Command line (Python)
 
 Requires Python 3.11+.
 
@@ -170,16 +198,50 @@ seconds per frame ≈ t_vsync + H * (t_hsync + t_porch + W / pixel_rate)
 - Lower sync frequencies survive tape well. Keep a clear gap between
   `f_hsync` and `f_black`, or noise on black areas will trigger false syncs.
 
+## Developing the web app
+
+The web app lives in `web/` (Vite + TypeScript). Its signal core is the Rust
+crate in `wasm/`, built with [wasm-pack](https://github.com/drager/wasm-pack).
+You need Rust (with `rustup target add wasm32-unknown-unknown`), wasm-pack
+and Node 20+.
+
+```bash
+cd web
+npm install
+npm run dev        # builds the wasm core, then starts a dev server
+npm test           # Vitest, running the real wasm in Node
+npm run build      # static site in web/dist/
+```
+
+Parity with the Python reference:
+
+```bash
+python scripts/make_golden.py                 # fixtures from the Python implementation
+cargo test --manifest-path wasm/Cargo.toml    # Rust round-trip + golden tests
+```
+
+The golden tests decode the same audio with both implementations and require
+identical frame counts and sync statistics, plus frames within 40 dB PSNR. In
+practice the frames come out bit-for-bit identical. The tape simulator uses a
+different random number generator, so for it the tests only check behaviour.
+
+On every push to `main`, `.github/workflows/pages.yml` deploys `web/dist` to
+GitHub Pages. To turn this on once: *Settings → Pages → Source: GitHub
+Actions*.
+
 ## Layout
 
 ```
-src/video_melt/core/    pure-numpy signal core (config, encode, decode); port this to JS
+src/video_melt/core/    pure-numpy signal core (config, encode, decode): the reference implementation
 src/video_melt/io.py    OpenCV video / webcam / soundfile I/O
 src/video_melt/cli.py   `video-melt` console script
 src/video_melt/live.py  experimental sounddevice live modes
 src/video_melt/tapesim.py  tape degradation model (used by the example and tests)
 examples/tape_sim.py    degrade a WAV like a worn cassette
 tests/                  round-trip, degradation, CLI, core-purity tests
+scripts/make_golden.py  golden fixtures from the Python core for the Rust port
+wasm/                   Rust port of the signal core + tape sim, compiled to WebAssembly
+web/                    browser app: Vite + TypeScript, WebGL display, AudioWorklet live I/O
 ```
 
 ## Ideas / next steps
@@ -188,7 +250,8 @@ tests/                  round-trip, degradation, CLI, core-purity tests
 - Stereo: put a pilot or sync tone on one channel for more robust sync.
 - Interlacing, or sending only changed lines (conditional replenishment), for more fps.
 - A digital-modem mode carrying real compressed video, for codec-style datamosh.
-- A browser port: AudioWorklet encoder/decoder plus a WebGL display.
+- ~~A browser port: AudioWorklet encoder/decoder plus a WebGL display.~~ Done: see the web app.
+- Live tape simulation in the web app's loopback path.
 
 ## License
 
