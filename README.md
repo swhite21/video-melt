@@ -1,2 +1,195 @@
 # video-melt
-video data thrasher for visual experimenting
+
+Video data thrasher for visual experimenting.
+
+Video Melt turns video (a webcam or a video file) into an **audio signal**,
+so you can mangle that audio outside the computer (DAW effects, pitch shift,
+reverb, guitar pedals, recording it to cassette and back) and then **decode
+it back into video**. The point is not fidelity. The point is that analog
+abuse of the audio turns into new kinds of video glitches: skew, warp,
+smear, snow, torn lines, and ghosting.
+
+It works like slow-scan TV (SSTV): every frame is scanned line by line, and
+brightness is sent as an audio frequency (FM). Each line and frame starts with
+a sync tone, so the decoder can find its place again after tape speed drift,
+wow and flutter, or dropouts. Timing errors show up as warped images instead
+of a total loss of picture.
+
+> Status: Python proof of concept (`poc/python-fm-raster`). Grayscale only.
+> The signal core is pure numpy so it can be ported to the browser
+> (AudioWorklet + WebGL) later.
+
+## Install
+
+Requires Python 3.11+.
+
+```bash
+git clone https://github.com/swhite21/video-melt && cd video-melt
+python3 -m venv .venv && source .venv/bin/activate
+pip install -e ".[dev]"          # core + pytest
+pip install -e ".[live]"         # optional: sounddevice for the experimental live modes
+pytest                           # run the tests
+```
+
+`ffmpeg` is optional. It is only needed for `decode --with-audio`, which muxes
+the audio into the output mp4.
+
+## Usage
+
+```bash
+video-melt presets                                    # list signal presets
+
+# video file -> WAV (default preset "cassette")
+video-melt encode input.mp4 -o melt.wav --duration 30
+
+# webcam 0 -> WAV, 20 seconds of audio
+video-melt encode 0 -o cam.wav --duration 20
+
+# no footage handy? built-in synthetic test clip
+video-melt encode synthetic -o test.wav --duration 10
+
+# ...mangle melt.wav in a DAW / on tape / with the simulator...
+python examples/tape_sim.py melt.wav melt_worn.wav --preset trashed
+
+# WAV -> mp4 (+ optional PNG frames, + optional audio track)
+video-melt decode melt_worn.wav -o melt_worn.mp4 --frames-dir frames/ --with-audio
+```
+
+**Encode and decode need the same signal format.** Use the same `--preset`
+and the same overrides (`--width`, `--height`, `--pixel-rate`, `--f-black`,
+`--f-white`, `--f-hsync`, `--f-vsync`) on both sides. Sample rate is taken from
+the file on decode, so a 44.1 kHz recording of a 48 kHz encode is fine.
+
+Useful options:
+
+| option | what it does |
+| --- | --- |
+| `encode --mode realtime` (default) | Samples the source on the audio clock. Decoded video stays in real time; motion is sub-sampled to the preset's fps. |
+| `encode --mode every --every N` | Encodes every Nth source frame back to back. Nothing is skipped, but the audio gets longer than the source (slow motion). |
+| `decode --no-hold` | Lines that never arrive go black. The default keeps the previous frame's line, which gives datamosh-style smearing. |
+| `decode --no-speed-comp` | Don't correct brightness for pitch or speed shift. Pitch-shifting then becomes a brightness and contrast effect. |
+| `decode --smooth 2.5` | More frequency smoothing: softer, less snow. |
+| `decode --scale 8 --smooth-upscale` | Output upscaling: nearest-neighbour by default, bilinear with this flag. |
+| `decode --channel left` | Pick one channel of a stereo recording (default: mix). |
+
+### Live (experimental, untested)
+
+```bash
+video-melt live devices                     # list audio devices
+video-melt live tx --source 0 --device 3    # webcam -> audio out (line out of your interface)
+video-melt live rx --device 3               # audio in -> decoded preview window (press q to quit)
+```
+
+Run `tx` and `rx` in two terminals to loop the signal through a pedal chain,
+a mixer, or a tape deck in monitor mode. The receiver re-decodes a rolling
+window of about 2.5 frames, so expect roughly one frame of latency. These
+modes need `sounddevice` and a desktop session (OpenCV windows). CI never runs them.
+
+## Round-tripping through a DAW or a cassette deck
+
+- **Use a line-level audio interface.** Avoid laptop or USB mic inputs. Their
+  automatic gain control and noise suppression pump the level and eat the sync
+  tones. Turn off any "voice" processing, AGC, or noise reduction.
+- **Levels:** record at about -12 to -6 dBFS peak. Light saturation looks
+  good. Hard clipping adds harmonics that read as false sync and bright
+  speckles.
+- **Cassette:** use the `cassette` or `cassette-lofi` preset. Turn Dolby NR
+  off, or use the same setting for record and playback. Normal (Type I) tape
+  is fine. Record a few seconds of leader before the picture starts.
+- **DAW:** export WAV or FLAC. Lossy codecs (MP3/AAC) work but add their own
+  smear. Fun things to try:
+  - Reverb or delay: ghost images and horizontal smearing.
+  - Chorus or flanger: wobbly verticals.
+  - Pitch shift: brightness changes, or none with speed comp on.
+  - Varispeed or tape-stop: shear and tearing.
+  - Bitcrush: posterised noise.
+  - Gating: torn lines.
+- **Digital path:** the `clean*` presets use 2–9 kHz, so they need a clean,
+  full-band path. Through a cassette they will mostly turn to noise, which can
+  also be the point.
+
+## Signal format (v0)
+
+Mono, phase-continuous sine FM. The ordering of frequencies is
+`f_vsync < f_hsync < f_black < f_white`.
+
+```
+leader: f_black for 0.15 s
+frame:  | VSYNC  t_vsync @ f_vsync | line 0 | line 1 | ... | line H-1 |
+line:   | HSYNC  t_hsync @ f_hsync | porch t_porch @ f_black | W pixels, W / pixel_rate seconds |
+trailer: f_black for 0.15 s
+pixel luminance v in [0,1]  ->  f = f_black + v * (f_white - f_black), linearly interpolated between pixels
+```
+
+VSYNC is followed immediately by line 0's HSYNC, so the decoder sees one long
+"below black" run whose end marks the start of line 0.
+
+**Decoder**
+1. Band-limited analytic signal (FFT Hilbert transform, in overlapping blocks).
+2. Instantaneous frequency (phase difference), smoothed over about one pixel.
+3. Envelope for gating, so silence and dropouts aren't read as sync.
+4. Sync runs: frequency below `(f_hsync+f_black)/2` for at least half a sync
+   length. A run is a frame sync if at least half of `t_vsync` of it is below
+   `(f_vsync+f_hsync)/2`.
+5. Speed and pitch compensation: brightness is rescaled from the measured HSYNC
+   frequency, and the line period is estimated from the median sync spacing.
+6. Flywheel: each sync's line number comes from the gap since the last sync and
+   an adaptive line-period estimate. Missed syncs are filled in at predicted
+   positions, and a lost VSYNC is covered when the line counter wraps. Timing
+   errors therefore become skew instead of loss of lock.
+7. Pixels: each pixel is the mean frequency over the central 60 % of its time
+   cell.
+
+### Presets
+
+| preset | size | sample rate | sync / black..white | pixel rate | line | audio per frame | fps |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `cassette` (default) | 64×48 | 44.1 kHz | 800 / 1200, 1600..4000 Hz | 4000 px/s | 20 ms | 0.99 s | 1.0 |
+| `cassette-lofi` | 40×30 | 44.1 kHz | 800 / 1200, 1600..4000 Hz | 4000 px/s | 14 ms | 0.45 s | 2.2 |
+| `clean` | 96×72 | 48 kHz | 1000 / 1500, 2000..9000 Hz | 24000 px/s | 6 ms | 0.45 s | 2.2 |
+| `clean-fast` | 64×48 | 48 kHz | 1000 / 1500, 2000..9000 Hz | 24000 px/s | 4.3 ms | 0.22 s | 4.6 |
+| `clean-hires` | 160×120 | 48 kHz | 1000 / 1500, 2000..9000 Hz | 24000 px/s | 8.3 ms | 1.0 s | 1.0 |
+
+### Bandwidth vs resolution
+
+An audio channel is tiny compared to video. Broadcast video needs about 4 MHz;
+a cassette gives you maybe 10–15 kHz, and only the 1–6 kHz part is
+dependable. You get about one pixel per carrier cycle or so. Rough budget:
+
+```
+seconds per frame ≈ t_vsync + H * (t_hsync + t_porch + W / pixel_rate)
+```
+
+- Doubling width **or** height roughly doubles the time per frame. Doubling
+  both quadruples it.
+- A higher `pixel_rate` makes frames faster but blurrier. FM can't resolve
+  changes much faster than the carrier, and tape smears high frequencies.
+  About `pixel_rate ≤ f_black + f_white` is a sane ceiling.
+- A wider `f_black..f_white` gives better contrast and noise immunity, but
+  needs more bandwidth. On tape, keep `f_white` under about 5 kHz.
+- Lower sync frequencies survive tape well. Keep a clear gap between
+  `f_hsync` and `f_black`, or noise on black areas will trigger false syncs.
+
+## Layout
+
+```
+src/video_melt/core/    pure-numpy signal core (config, encode, decode); port this to JS
+src/video_melt/io.py    OpenCV video / webcam / soundfile I/O
+src/video_melt/cli.py   `video-melt` console script
+src/video_melt/live.py  experimental sounddevice live modes
+src/video_melt/tapesim.py  tape degradation model (used by the example and tests)
+examples/tape_sim.py    degrade a WAV like a worn cassette
+tests/                  round-trip, degradation, CLI, core-purity tests
+```
+
+## Ideas / next steps
+
+- Colour: luma and chroma on separate stereo channels, or sequential R/G/B lines like SSTV Martin/Scottie.
+- Stereo: put a pilot or sync tone on one channel for more robust sync.
+- Interlacing, or sending only changed lines (conditional replenishment), for more fps.
+- A digital-modem mode carrying real compressed video, for codec-style datamosh.
+- A browser port: AudioWorklet encoder/decoder plus a WebGL display.
+
+## License
+
+GPL-3.0. See [LICENSE](LICENSE).
