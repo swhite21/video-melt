@@ -34,6 +34,8 @@ pub struct TapeParams {
     /// tanh drive; 0 disables
     pub saturation: f64,
     pub seed: u64,
+    /// stereo only: head azimuth error, delays the second channel by this many ms
+    pub azimuth_ms: f64,
 }
 
 impl Default for TapeParams {
@@ -53,6 +55,7 @@ impl Default for TapeParams {
             highpass_hz: Some(60.0),
             saturation: 1.5,
             seed: 0,
+            azimuth_ms: 0.0,
         }
     }
 }
@@ -201,10 +204,11 @@ pub fn linspace(a: f64, b: f64, num: usize) -> Vec<f64> {
     }
 }
 
-/// Variable-speed playback: read the input at a time-varying rate.
-pub fn speed_warp(x: &[f64], sr: u32, p: &TapeParams, rng: &mut Rng) -> Vec<f64> {
+/// Read positions (fractional input sample indices) of variable-speed playback of `n`
+/// samples. `None` for fewer than 2 samples (the input is then passed through).
+pub fn warp_positions(n: usize, sr: u32, p: &TapeParams, rng: &mut Rng) -> Option<Vec<f64>> {
     let srf = sr as f64;
-    let n_out = (x.len() as f64 / p.speed).max(0.0) as usize;
+    let n_out = (n as f64 / p.speed).max(0.0) as usize;
     let wow_ph = rng.uniform(0.0, 2.0 * PI);
     let flutter_ph = rng.uniform(0.0, 2.0 * PI);
     let t: Vec<f64> = (0..n_out).map(|i| i as f64 / srf).collect();
@@ -226,10 +230,10 @@ pub fn speed_warp(x: &[f64], sr: u32, p: &TapeParams, rng: &mut Rng) -> Vec<f64>
             *r *= 1.0 + interp(ti, &kx, &knots);
         }
     }
-    if x.len() < 2 {
-        return x.to_vec();
+    if n < 2 {
+        return None;
     }
-    let limit = (x.len() - 1) as f64;
+    let limit = (n - 1) as f64;
     let mut out = Vec::with_capacity(n_out);
     let mut pos = 0.0f64;
     for i in 0..n_out.max(1) {
@@ -239,11 +243,37 @@ pub fn speed_warp(x: &[f64], sr: u32, p: &TapeParams, rng: &mut Rng) -> Vec<f64>
         if pos >= limit {
             break;
         }
-        let j = pos.floor() as usize;
-        let frac = pos - j as f64;
-        out.push(x[j] + frac * (x[j + 1] - x[j]));
+        out.push(pos);
     }
-    out
+    Some(out)
+}
+
+/// Linear interpolation of `x` at fractional positions `pos` (all within `0..len-1`).
+fn resample(x: &[f64], pos: &[f64]) -> Vec<f64> {
+    pos.iter()
+        .map(|&q| {
+            let j = q.floor() as usize;
+            let frac = q - j as f64;
+            x[j] + frac * (x[j + 1] - x[j])
+        })
+        .collect()
+}
+
+/// Variable-speed playback: read the input at a time-varying rate.
+pub fn speed_warp(x: &[f64], sr: u32, p: &TapeParams, rng: &mut Rng) -> Vec<f64> {
+    match warp_positions(x.len(), sr, p, rng) {
+        Some(pos) => resample(x, &pos),
+        None => x.to_vec(),
+    }
+}
+
+/// Fractional delay by `samples` (linear interpolation); the start holds the first sample.
+pub fn delay(x: &[f64], samples: f64) -> Vec<f64> {
+    if samples == 0.0 || x.is_empty() {
+        return x.to_vec();
+    }
+    let fp: Vec<f64> = (0..x.len()).map(|i| i as f64).collect();
+    (0..x.len()).map(|i| interp(i as f64 - samples, &fp, x)).collect()
 }
 
 pub fn dropout_envelope(n: usize, sr: u32, depth: f64) -> Vec<f64> {
@@ -260,15 +290,23 @@ pub fn dropout_envelope(n: usize, sr: u32, depth: f64) -> Vec<f64> {
 }
 
 pub fn add_dropouts(x: &mut [f64], sr: u32, p: &TapeParams, rng: &mut Rng) {
-    let minutes = x.len() as f64 / sr as f64 / 60.0;
+    add_dropouts_channels(&mut [x], sr, p, rng);
+}
+
+/// Dropouts at the same places on every channel (all channels have the same length).
+pub fn add_dropouts_channels(chans: &mut [&mut [f64]], sr: u32, p: &TapeParams, rng: &mut Rng) {
+    let n = chans.first().map_or(0, |c| c.len());
+    let minutes = n as f64 / sr as f64 / 60.0;
     let count = rng.poisson(p.dropouts_per_min * minutes);
     for _ in 0..count {
         let dur = (rng.uniform(p.dropout_ms.0, p.dropout_ms.1) / 1000.0 * sr as f64).max(0.0) as usize;
-        let hi = (x.len() as f64 - dur as f64).max(1.0);
+        let hi = (n as f64 - dur as f64).max(1.0);
         let start = rng.uniform(0.0, hi) as usize;
         let env = dropout_envelope(dur, sr, p.dropout_depth);
-        for (v, e) in x.iter_mut().skip(start).zip(env) {
-            *v *= e;
+        for x in chans.iter_mut() {
+            for (v, e) in x.iter_mut().skip(start).zip(&env) {
+                *v *= e;
+            }
         }
     }
 }
@@ -357,42 +395,79 @@ pub fn sosfilt(sos: &[[f64; 6]], x: &mut [f64]) {
 
 /// Apply the full tape chain to a mono signal.
 pub fn degrade(x: &[f32], sr: u32, p: &TapeParams) -> Result<Vec<f32>, String> {
+    Ok(degrade_channels(&[x], sr, p)?.remove(0))
+}
+
+/// Apply the full tape chain to a signal given as one slice per channel (equal lengths).
+/// Mirrors Python's `degrade` on an (n, channels) array: one shared speed warp and
+/// dropouts on every channel at once (it is one tape transport), saturation and filters
+/// per channel, independent hiss per channel, and `azimuth_ms` delays the second channel.
+pub fn degrade_channels(chans: &[&[f32]], sr: u32, p: &TapeParams) -> Result<Vec<Vec<f32>>, String> {
     if !(p.speed.is_finite() && p.speed > 0.05 && p.speed < 20.0) {
         return Err("speed must be between 0.05 and 20".into());
     }
     if p.dropout_ms.0 < 0.0 || p.dropout_ms.1 < p.dropout_ms.0 {
         return Err("dropout_ms must be (min, max) with 0 <= min <= max".into());
     }
+    if !p.azimuth_ms.is_finite() || p.azimuth_ms.abs() > 1000.0 {
+        return Err("azimuth_ms must be between -1000 and 1000".into());
+    }
+    if chans.is_empty() {
+        return Ok(Vec::new());
+    }
+    let n_in = chans[0].len();
+    if chans.iter().any(|c| c.len() != n_in) {
+        return Err("audio channels differ in length".into());
+    }
     let mut rng = Rng::new(p.seed);
     let srf = sr as f64;
-    let xd: Vec<f64> = x.iter().map(|&v| v as f64).collect();
-    let mut y = speed_warp(&xd, sr, p, &mut rng);
-    if p.saturation > 0.0 {
-        let norm = p.saturation.tanh();
-        for v in y.iter_mut() {
-            *v = (p.saturation * *v).tanh() / norm;
-        }
+    let pos = warp_positions(n_in, sr, p, &mut rng);
+    let mut ys: Vec<Vec<f64>> = chans
+        .iter()
+        .map(|c| {
+            let xd: Vec<f64> = c.iter().map(|&v| v as f64).collect();
+            match &pos {
+                Some(pos) => resample(&xd, pos),
+                None => xd,
+            }
+        })
+        .collect();
+    if ys.len() > 1 && p.azimuth_ms != 0.0 {
+        ys[1] = delay(&ys[1], p.azimuth_ms / 1000.0 * srf);
     }
-    if let Some(hp) = p.highpass_hz {
-        if hp > 0.0 && hp < srf / 2.0 {
-            sosfilt(&butter_sos(2, hp, BType::Highpass, srf), &mut y);
+    for y in ys.iter_mut() {
+        if p.saturation > 0.0 {
+            let norm = p.saturation.tanh();
+            for v in y.iter_mut() {
+                *v = (p.saturation * *v).tanh() / norm;
+            }
         }
-    }
-    if let Some(lp) = p.lowpass_hz {
-        if lp > 0.0 && lp < srf / 2.0 {
-            sosfilt(&butter_sos(4, lp, BType::Lowpass, srf), &mut y);
+        if let Some(hp) = p.highpass_hz {
+            if hp > 0.0 && hp < srf / 2.0 {
+                sosfilt(&butter_sos(2, hp, BType::Highpass, srf), y);
+            }
+        }
+        if let Some(lp) = p.lowpass_hz {
+            if lp > 0.0 && lp < srf / 2.0 {
+                sosfilt(&butter_sos(4, lp, BType::Lowpass, srf), y);
+            }
         }
     }
     if p.dropouts_per_min > 0.0 {
-        add_dropouts(&mut y, sr, p, &mut rng);
+        let mut refs: Vec<&mut [f64]> = ys.iter_mut().map(|y| y.as_mut_slice()).collect();
+        add_dropouts_channels(&mut refs, sr, p, &mut rng);
     }
     if let Some(db) = p.hiss_db {
         if db > -120.0 {
             let sigma = 10f64.powf(db / 20.0);
-            for v in y.iter_mut() {
-                *v += rng.normal(0.0, sigma);
+            // sample-major order, like numpy's normal(size=(n, channels))
+            let n = ys[0].len();
+            for i in 0..n {
+                for y in ys.iter_mut() {
+                    y[i] += rng.normal(0.0, sigma);
+                }
             }
         }
     }
-    Ok(y.iter().map(|&v| v.clamp(-1.0, 1.0) as f32).collect())
+    Ok(ys.into_iter().map(|y| y.iter().map(|&v| v.clamp(-1.0, 1.0) as f32).collect()).collect())
 }

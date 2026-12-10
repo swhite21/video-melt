@@ -8,6 +8,10 @@
 //!  4. Optional speed / pitch compensation from the measured sync frequency.
 //!  5. Flywheel state machine that turns syncs into line numbers, so timing errors
 //!     become skew instead of loss of lock.
+//!
+//! Stereo configs: both channels are demodulated; syncs are detected on their
+//! envelope-weighted mean frequency and each channel's pixels are read at that
+//! shared slot timing.
 
 use std::f64::consts::PI;
 
@@ -16,9 +20,32 @@ use rustfft::FftPlanner;
 use serde::Serialize;
 
 use crate::color::{chroma_upsample, yuv_to_rgb};
-use crate::config::{py_round, ColorMode, SignalConfig};
+use crate::config::{py_round, ColorMode, SignalConfig, StereoMode};
 
 // --------------------------------------------------------------------------- DSP helpers
+
+/// Shared (frequency, envelope) track for sync detection from per-channel demodulator
+/// output: the envelope-weighted mean frequency and the mean envelope. Mirrors Python's
+/// `combine_tracks`; one track is returned unchanged.
+pub fn combine_tracks(tracks: &[(Vec<f64>, Vec<f64>)]) -> (Vec<f64>, Vec<f64>) {
+    if tracks.len() == 1 {
+        return tracks[0].clone();
+    }
+    let n = tracks[0].0.len();
+    let k = tracks.len() as f64;
+    let mut freq = vec![0.0f64; n];
+    let mut env = vec![0.0f64; n];
+    for i in 0..n {
+        let (mut num, mut den) = (0.0f64, 0.0f64);
+        for (f, e) in tracks {
+            num += e[i] * f[i];
+            den += e[i];
+        }
+        freq[i] = num / den.max(1e-12);
+        env[i] = den / k;
+    }
+    (freq, env)
+}
 
 /// `np.fft.fftfreq(n, 1/sr)`
 fn fftfreq(n: usize, sr: f64) -> Vec<f64> {
@@ -302,6 +329,8 @@ pub struct DecodeStats {
     pub line_period_ratio: f64,
     /// values per pixel in the frames: 1 (luma) or 3 (RGB)
     pub channels: usize,
+    /// audio channels of the signal format: 1 (mono) or 2 (stereo)
+    pub audio_channels: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -330,9 +359,10 @@ impl Default for DecodeOptions {
     }
 }
 
-/// Reads pixel values out of the demodulated frequency track.
+/// Reads pixel values out of the demodulated frequency tracks (one cumsum per channel).
 struct LineReader {
-    cs: Vec<f64>,
+    css: Vec<Vec<f64>>,
+    stereo: StereoMode,
     n: f64,
     w: usize,
     sr: f64,
@@ -348,21 +378,22 @@ struct LineReader {
 impl LineReader {
     /// `np.interp(pos, arange(N+1), cs)`
     #[inline]
-    fn cs_at(&self, pos: f64) -> f64 {
-        let last = self.cs.len() - 1;
+    fn cs_at(cs: &[f64], pos: f64) -> f64 {
+        let last = cs.len() - 1;
         if pos <= 0.0 {
-            return self.cs[0];
+            return cs[0];
         }
         if pos >= last as f64 {
-            return self.cs[last];
+            return cs[last];
         }
         let j = pos.floor() as usize;
-        let slope = self.cs[j + 1] - self.cs[j];
-        slope * (pos - j as f64) + self.cs[j]
+        let slope = cs[j + 1] - cs[j];
+        slope * (pos - j as f64) + cs[j]
     }
 
-    /// Mean value (in [0, 1]) of each of `cells` cells of the segment starting `offset` s after the sync.
-    fn segment(&self, sync_end: f64, t_est: f64, offset: f64, dur: f64, cells: usize) -> Vec<f64> {
+    /// Mean value (in [0, 1]) of each of `cells` cells of channel `c`'s segment starting `offset` s after the sync.
+    fn segment(&self, c: usize, sync_end: f64, t_est: f64, offset: f64, dur: f64, cells: usize) -> Vec<f64> {
+        let cs = &self.css[c];
         let nc = cells as f64;
         let half = 0.3 / nc;
         let sc = t_est / self.t_nom;
@@ -374,27 +405,49 @@ impl LineReader {
                 let a = (start + span * (centre - half)).clamp(0.0, self.n);
                 let b = (start + span * (centre + half)).clamp(0.0, self.n);
                 let width = b - a;
-                let mean = if width > 1e-9 { (self.cs_at(b) - self.cs_at(a)) / width.max(1e-9) } else { self.fb };
+                let mean = if width > 1e-9 { (Self::cs_at(cs, b) - Self::cs_at(cs, a)) / width.max(1e-9) } else { self.fb };
                 ((mean - self.fb) / self.fspan).clamp(0.0, 1.0)
             })
             .collect()
     }
 
-    /// One line: `w` luma values, or `w * 3` interleaved RGB values in yuv mode.
-    fn read(&self, sync_end: f64, t_est: f64) -> Vec<f32> {
-        let luma = self.segment(sync_end, t_est, self.t_porch, self.t_pixels, self.w);
-        let Some((wc, t_chroma)) = self.chroma else {
-            return luma.iter().map(|&v| v as f32).collect();
-        };
-        let t_u = self.t_porch + self.t_pixels;
-        let t_v = t_u + t_chroma;
-        let cu = chroma_upsample(&self.segment(sync_end, t_est, t_u, t_chroma, wc), self.w);
-        let cv = chroma_upsample(&self.segment(sync_end, t_est, t_v, t_chroma, wc), self.w);
+    fn rgb(&self, luma: &[f64], cu: &[f64], cv: &[f64]) -> Vec<f32> {
         let mut out = Vec::with_capacity(self.w * 3);
         for x in 0..self.w {
             out.extend(yuv_to_rgb(luma[x], cu[x], cv[x]).map(|v| v as f32));
         }
         out
+    }
+
+    /// One picture line from channel `c`: `w` luma values, or `w * 3` interleaved RGB values in yuv mode.
+    fn read_line(&self, c: usize, sync_end: f64, t_est: f64) -> Vec<f32> {
+        let luma = self.segment(c, sync_end, t_est, self.t_porch, self.t_pixels, self.w);
+        let Some((wc, t_chroma)) = self.chroma else {
+            return luma.iter().map(|&v| v as f32).collect();
+        };
+        let t_u = self.t_porch + self.t_pixels;
+        let t_v = t_u + t_chroma;
+        let cu = chroma_upsample(&self.segment(c, sync_end, t_est, t_u, t_chroma, wc), self.w);
+        let cv = chroma_upsample(&self.segment(c, sync_end, t_est, t_v, t_chroma, wc), self.w);
+        self.rgb(&luma, &cu, &cv)
+    }
+
+    /// Every picture line of one slot, in row order (1 line, or 2 in stereo `lines` mode).
+    fn read(&self, sync_end: f64, t_est: f64) -> Vec<Vec<f32>> {
+        match self.stereo {
+            StereoMode::Off => vec![self.read_line(0, sync_end, t_est)],
+            StereoMode::Lines => vec![self.read_line(0, sync_end, t_est), self.read_line(1, sync_end, t_est)],
+            StereoMode::Chroma => {
+                let (wc, t_chroma) = self.chroma.expect("chroma split needs yuv");
+                let luma = self.segment(0, sync_end, t_est, self.t_porch, self.t_pixels, self.w);
+                let cu = chroma_upsample(&self.segment(1, sync_end, t_est, self.t_porch, t_chroma, wc), self.w);
+                let cv = chroma_upsample(
+                    &self.segment(1, sync_end, t_est, self.t_porch + t_chroma, t_chroma, wc),
+                    self.w,
+                );
+                vec![self.rgb(&luma, &cu, &cv)]
+            }
+        }
     }
 }
 
@@ -402,6 +455,9 @@ struct Assembler {
     /// values per row: width * channels
     w: usize,
     h: usize,
+    /// sync slots per frame, and picture rows per slot
+    slots: usize,
+    rows_per_slot: usize,
     hold: bool,
     frames: Vec<Vec<f32>>,
     starts: Vec<i64>,
@@ -440,18 +496,24 @@ impl Assembler {
         self.start = start;
     }
 
-    fn put_line(&mut self, values: &[f32], at: f64, t_est: f64) {
-        if self.line >= self.h {
+    /// Write one slot's lines; `self.line` counts slots.
+    fn put_line(&mut self, rows: &[Vec<f32>], at: f64, t_est: f64) {
+        if self.line >= self.slots {
             self.emit();
             self.flywheel_frames += 1;
-            let carry = self.line - self.h;
+            let carry = self.line - self.slots;
             self.new_frame((at - carry as f64 * t_est) as i64, false);
             self.line = carry;
         }
-        let (y, w) = (self.line, self.w);
+        let w = self.w;
         let cur = self.cur.as_mut().expect("frame in progress");
-        cur[y * w..(y + 1) * w].copy_from_slice(values);
-        self.written[y] = true;
+        for (k, values) in rows.iter().enumerate() {
+            let y = self.line * self.rows_per_slot + k;
+            if y < self.h {
+                cur[y * w..(y + 1) * w].copy_from_slice(values);
+                self.written[y] = true;
+            }
+        }
     }
 
     fn written_count(&self) -> usize {
@@ -459,11 +521,39 @@ impl Assembler {
     }
 }
 
-/// Decode a mono signal into frames.
+/// Decode a mono signal into frames (mono configs only).
 pub fn decode(x: &[f64], cfg: &SignalConfig, opts: DecodeOptions) -> Result<DecodeResult, String> {
+    decode_channels(&[x], cfg, opts)
+}
+
+/// Decode a signal given as one slice per audio channel. A mono config mixes several
+/// channels to mono (like Python's `decode` on an (n, channels) array); a stereo config
+/// needs at least 2 channels and uses the first two.
+pub fn decode_channels(chans: &[&[f64]], cfg: &SignalConfig, opts: DecodeOptions) -> Result<DecodeResult, String> {
     cfg.validate()?;
+    if chans.is_empty() {
+        return Err("no audio channels".into());
+    }
+    let n_in = chans[0].len();
+    if chans.iter().any(|c| c.len() != n_in) {
+        return Err("audio channels differ in length".into());
+    }
     let sr = cfg.sample_rate as f64;
-    let (freq, env) = demodulate(x, cfg, opts.smooth);
+    let tracks: Vec<(Vec<f64>, Vec<f64>)> = if cfg.audio_channels() == 1 {
+        if chans.len() == 1 {
+            vec![demodulate(chans[0], cfg, opts.smooth)]
+        } else {
+            let k = chans.len() as f64;
+            let mix: Vec<f64> = (0..n_in).map(|i| chans.iter().map(|c| c[i]).sum::<f64>() / k).collect();
+            vec![demodulate(&mix, cfg, opts.smooth)]
+        }
+    } else {
+        if chans.len() < 2 {
+            return Err("stereo format needs 2-channel audio".into());
+        }
+        chans[..2].iter().map(|c| demodulate(c, cfg, opts.smooth)).collect()
+    };
+    let (freq, env) = combine_tracks(&tracks);
     let mut fcfg = cfg.clone();
     let mut events = detect_syncs(&freq, &env, &fcfg);
     let mut pitch = 1.0;
@@ -487,15 +577,23 @@ pub fn decode(x: &[f64], cfg: &SignalConfig, opts: DecodeOptions) -> Result<Deco
     let t_nom = cfg.t_line() * sr;
     let t_global = estimate_line_period(&events, cfg);
     let (lo_t, hi_t) = (0.8 * t_global, 1.25 * t_global);
-    let mut cs = Vec::with_capacity(n + 1);
-    cs.push(0.0f64);
-    let mut acc = 0.0;
-    for &f in &freq {
-        acc += f;
-        cs.push(acc);
-    }
+    let css: Vec<Vec<f64>> = tracks
+        .iter()
+        .map(|(f, _)| {
+            let mut cs = Vec::with_capacity(f.len() + 1);
+            cs.push(0.0f64);
+            let mut acc = 0.0;
+            for &v in f {
+                acc += v;
+                cs.push(acc);
+            }
+            cs
+        })
+        .collect();
+    let slots = cfg.slots();
     let reader = LineReader {
-        cs,
+        css,
+        stereo: cfg.stereo,
         n: n as f64,
         w,
         sr,
@@ -511,6 +609,8 @@ pub fn decode(x: &[f64], cfg: &SignalConfig, opts: DecodeOptions) -> Result<Deco
     let mut asm = Assembler {
         w: w * ch,
         h,
+        slots,
+        rows_per_slot: if cfg.stereo == StereoMode::Lines { 2 } else { 1 },
         hold: opts.hold,
         frames: Vec::new(),
         starts: Vec::new(),
@@ -548,7 +648,7 @@ pub fn decode(x: &[f64], cfg: &SignalConfig, opts: DecodeOptions) -> Result<Deco
         if k < 1 {
             continue; // spurious sync inside a line
         }
-        if k > h as i64 + 2 {
+        if k > slots as i64 + 2 {
             asm.emit();
             locked = false;
             continue;
@@ -583,12 +683,20 @@ pub fn decode(x: &[f64], cfg: &SignalConfig, opts: DecodeOptions) -> Result<Deco
         pitch,
         line_period_ratio: t_global / t_nom,
         channels: ch,
+        audio_channels: cfg.audio_channels(),
     };
     Ok(DecodeResult { frames: asm.frames, frame_starts: asm.starts, sample_rate: cfg.sample_rate, stats })
 }
 
-/// Convenience: decode f32 samples.
+/// Convenience: decode mono f32 samples.
 pub fn decode_f32(x: &[f32], cfg: &SignalConfig, opts: DecodeOptions) -> Result<DecodeResult, String> {
     let xd: Vec<f64> = x.iter().map(|&v| v as f64).collect();
     decode(&xd, cfg, opts)
+}
+
+/// Convenience: decode f32 samples given as one slice per audio channel.
+pub fn decode_channels_f32(chans: &[&[f32]], cfg: &SignalConfig, opts: DecodeOptions) -> Result<DecodeResult, String> {
+    let xd: Vec<Vec<f64>> = chans.iter().map(|c| c.iter().map(|&v| v as f64).collect()).collect();
+    let refs: Vec<&[f64]> = xd.iter().map(|c| c.as_slice()).collect();
+    decode_channels(&refs, cfg, opts)
 }

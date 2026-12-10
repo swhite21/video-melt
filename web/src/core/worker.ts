@@ -2,8 +2,9 @@
 // Web Worker that owns the WebAssembly signal core. All DSP runs here, off the UI thread.
 import init, * as core from "../wasm-pkg/video_melt_core.js";
 import wasmUrl from "../wasm-pkg/video_melt_core_bg.wasm?url";
-import type { ConfigInfo, DecodeOptions, DecodeStats, SignalConfig } from "../types";
+import { audioChannels, type ConfigInfo, type DecodeOptions, type DecodeStats, type SignalConfig } from "../types";
 import { LiveReceiver } from "./liveReceiver";
+import { joinPlanar, splitPlanar } from "../audio/planar";
 
 declare const self: DedicatedWorkerGlobalScope;
 
@@ -16,8 +17,9 @@ type Handler = (msg: any) => unknown | Promise<unknown>;
 type Out = { result: unknown; transfer?: Transferable[] };
 
 function out(result: unknown, ...buffers: ArrayBufferView[]): Out {
-  return { result, transfer: buffers.map((b) => b.buffer as ArrayBuffer) };
+  return { result, transfer: [...new Set(buffers.map((b) => b.buffer as ArrayBuffer))] };
 }
+
 
 const handlers: Record<string, Handler> = {
   presets: () =>
@@ -31,12 +33,14 @@ const handlers: Record<string, Handler> = {
     return out(key);
   },
   encoderLeader: (m: { key: number }) => {
-    const s = enc(m.key).leader();
-    return out(s, s);
+    const e = enc(m.key);
+    const s = splitPlanar(e.leader(), e.audio_channels);
+    return out(s, ...s);
   },
   encodeFrame: (m: { key: number; frame: Float32Array }) => {
-    const s = enc(m.key).encode_frame(m.frame);
-    return out(s, s);
+    const e = enc(m.key);
+    const s = splitPlanar(e.encode_frame(m.frame), e.audio_channels);
+    return out(s, ...s);
   },
   encoderFree: (m: { key: number }) => {
     encoders.get(m.key)?.free();
@@ -44,9 +48,15 @@ const handlers: Record<string, Handler> = {
     return out(null);
   },
 
-  decode: (m: { samples: Float32Array; cfg: SignalConfig; opts: DecodeOptions }) => {
+  decode: (m: { audio: Float32Array[]; cfg: SignalConfig; opts: DecodeOptions }) => {
     const t0 = performance.now();
-    const res = core.decode(m.samples, JSON.stringify(m.cfg), m.opts.hold, m.opts.speed_comp, m.opts.smooth);
+    if (m.audio.length !== audioChannels(m.cfg)) {
+      throw new Error(
+        audioChannels(m.cfg) === 2 ? "This is a stereo format, but the audio has one channel." : "A mono format needs one channel.",
+      );
+    }
+    const samples = joinPlanar(m.audio);
+    const res = core.decode(samples, JSON.stringify(m.cfg), m.opts.hold, m.opts.speed_comp, m.opts.smooth);
     const frames = res.take_frames();
     const starts = res.take_starts();
     const stats = JSON.parse(res.stats) as DecodeStats;
@@ -55,9 +65,10 @@ const handlers: Record<string, Handler> = {
     return out({ frames, starts, stats, channels, ms: performance.now() - t0 }, frames, starts);
   },
 
-  degrade: (m: { samples: Float32Array; sampleRate: number; params: unknown }) => {
-    const y = core.degrade(m.samples, m.sampleRate, JSON.stringify(m.params));
-    return out(y, y);
+  degrade: (m: { audio: Float32Array[]; sampleRate: number; params: unknown }) => {
+    const n = m.audio.length;
+    const y = splitPlanar(core.degrade(joinPlanar(m.audio), m.sampleRate, JSON.stringify(m.params), n), n);
+    return out(y, ...y);
   },
 
   synthetic: (m: { t: number; width: number; height: number; color: boolean }) => {

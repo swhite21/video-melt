@@ -5,6 +5,7 @@
     cargo test --manifest-path wasm/Cargo.toml
 
 Arrays are raw little-endian float32/float64 files; manifest.json describes the cases.
+Stereo audio and frequency tracks are stored interleaved, shape (n, audio_channels).
 The fixtures are generated (gitignored), never edited by hand.
 """
 
@@ -39,6 +40,7 @@ def decode_case(case: str, audio: np.ndarray, cfg, **opts) -> dict:
     return dict(
         name=case,
         config=asdict(cfg),
+        audio_channels=cfg.audio_channels,
         audio=save(f"{case}.audio.f32", audio, "<f4"),
         options=dict(hold=opts.get("hold", True), speed_comp=opts.get("speed_comp", True),
                      smooth=opts.get("smooth", 1.0)),
@@ -59,6 +61,7 @@ def main() -> int:
         manifest["encode"].append(dict(
             name=name,
             config=asdict(cfg),
+            audio_channels=cfg.audio_channels,
             n_frames=len(frames),
             frames=save(f"enc_{name}.frames.f32", np.stack(frames), "<f4"),
             audio=save(f"enc_{name}.audio.f32", audio, "<f4"),
@@ -98,6 +101,22 @@ def main() -> int:
                    TapeParams(speed=0.99, wow_depth=0.008, hiss_db=-30, dropouts_per_min=20))
     manifest["decode"].append(decode_case("dec_color_tape", worn, cfg))
     manifest["decode"].append(decode_case("dec_color_tape_nocomp", worn, cfg, speed_comp=False))
+
+    # --- stereo through the Python tape sim (shared transport, azimuth skew) ---------------
+    cfg = PRESETS["cassette-stereo"]
+    frames = synthetic_clip(10, cfg.width, cfg.height, fps=cfg.realtime_fps)
+    worn = degrade(encode_frames(frames, cfg), cfg.sample_rate,
+                   TapeParams(speed=0.99, wow_depth=0.008, hiss_db=-30, dropouts_per_min=20, azimuth_ms=0.15))
+    manifest["decode"].append(decode_case("dec_stereo_tape", worn, cfg))
+
+    # --- stereo luma/chroma with the right channel dead (hiss) for one frame ---------------
+    cfg = PRESETS["cassette-color-stereo"]
+    frames = synthetic_clip(4, cfg.width, cfg.height, fps=cfg.realtime_fps, color=True)
+    audio = encode_frames(frames, cfg)
+    a = int((cfg.leader + 1.5 * cfg.t_frame) * cfg.sample_rate)
+    b = int((cfg.leader + 2.5 * cfg.t_frame) * cfg.sample_rate)
+    audio[a:b, 1] = np.random.default_rng(3).normal(0, 0.05, b - a)
+    manifest["decode"].append(decode_case("dec_stereo_chroma_dropout", audio, cfg))
 
     # --- long signal: blockwise analytic signal path ------------------------------------
     cfg = PRESETS["clean-fast"]

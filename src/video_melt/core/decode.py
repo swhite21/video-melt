@@ -15,6 +15,11 @@ Pipeline:
      errors become skew and warp instead of total loss of lock. Lines whose
      sync was lost are read at the predicted position; frames whose VSYNC was
      lost are emitted when the line counter wraps.
+
+Stereo configs: both channels are demodulated separately. Sync detection runs on
+their envelope-weighted mean frequency (both channels carry the same sync tones,
+and a dropout on one channel then can't fake a sync), and each channel's pixels
+are read at that shared slot timing.
 """
 
 from __future__ import annotations
@@ -105,6 +110,21 @@ def demodulate(x: np.ndarray, cfg: SignalConfig, smooth: float = 1.0) -> tuple[n
     freq = moving_average(freq, w)
     env = moving_average(np.abs(z), max(w, int(sr / cfg.f_vsync)))
     return freq, env
+
+
+def combine_tracks(tracks: list[tuple[np.ndarray, np.ndarray]]) -> tuple[np.ndarray, np.ndarray]:
+    """Shared (frequency, envelope) track for sync detection from per-channel demodulator
+    output: the envelope-weighted mean frequency and the mean envelope. One track is
+    returned unchanged."""
+    if len(tracks) == 1:
+        return tracks[0]
+    num = np.zeros_like(tracks[0][0])
+    den = np.zeros_like(tracks[0][1])
+    for f, e in tracks:
+        num += e * f
+        den += e
+    freq = num / np.maximum(den, 1e-12)
+    return freq, den / len(tracks)
 
 
 # --------------------------------------------------------------------------- sync detection
@@ -200,7 +220,10 @@ def decode(
     speed_comp: bool = True,
     smooth: float = 1.0,
 ) -> DecodeResult:
-    """Decode a mono signal into frames.
+    """Decode a signal into frames.
+
+    x: (n,) mono samples, or (n, channels) — mixed to mono for a mono config;
+       a stereo config needs at least 2 channels and uses the first two.
 
     hold:       lines that never arrive keep the previous frame's content
                 (datamosh-style smearing) instead of going black.
@@ -211,9 +234,16 @@ def decode(
     cfg.validate()
     sr = cfg.sample_rate
     x = np.asarray(x, dtype=np.float64)
-    if x.ndim > 1:
-        x = x.mean(axis=1)
-    freq, env = demodulate(x, cfg, smooth)
+    if cfg.audio_channels == 1:
+        if x.ndim > 1:
+            x = x.mean(axis=1)
+        chans = [x]
+    else:
+        if x.ndim != 2 or x.shape[1] < 2:
+            raise ValueError("stereo format needs 2-channel audio")
+        chans = [x[:, 0], x[:, 1]]
+    tracks = [demodulate(c, cfg, smooth) for c in chans]
+    freq, env = combine_tracks(tracks)
     fcfg = cfg
     events = detect_syncs(freq, env, fcfg)
     pitch = 1.0
@@ -226,11 +256,12 @@ def decode(
             events = detect_syncs(freq, env, fcfg)
 
     W, H = cfg.width, cfg.height
+    S = cfg.slots
     N = len(freq)
     T_nom = cfg.t_line * sr
     T_global = estimate_line_period(events, cfg)
     lo_T, hi_T = 0.8 * T_global, 1.25 * T_global
-    cs = np.concatenate(([0.0], np.cumsum(freq)))
+    css = [np.concatenate(([0.0], np.cumsum(f))) for f, _ in tracks]
     grid = np.arange(N + 1, dtype=np.float64)
     fb, fspan = fcfg.f_black, fcfg.f_white - fcfg.f_black
     color = cfg.color == "yuv"
@@ -240,7 +271,8 @@ def decode(
     t_u = t_y + cfg.t_pixels
     t_v = t_u + cfg.t_chroma
 
-    def read_segment(sync_end: float, T_est: float, offset: float, dur: float, n_cells: int) -> np.ndarray:
+    def read_segment(cs: np.ndarray, sync_end: float, T_est: float, offset: float, dur: float,
+                     n_cells: int) -> np.ndarray:
         """Mean value of each of n_cells cells of the segment starting `offset` s after the sync."""
         # sample the central part of each pixel cell: less smear from neighbours and
         # from the next segment's (or line's sync pulse) bleeding into the last pixel
@@ -256,13 +288,27 @@ def decode(
         means = np.where(widths > 1e-9, diff / np.maximum(widths, 1e-9), fb)
         return np.clip((means - fb) / fspan, 0.0, 1.0)
 
-    def read_line(sync_end: float, T_est: float) -> np.ndarray:
-        luma = read_segment(sync_end, T_est, t_y, cfg.t_pixels, W)
+    def read_line(cs: np.ndarray, sync_end: float, T_est: float) -> np.ndarray:
+        """One picture line (Y, or Y U V in colour) from one channel."""
+        luma = read_segment(cs, sync_end, T_est, t_y, cfg.t_pixels, W)
         if not color:
             return luma.astype(np.float32)
-        cu = chroma_upsample(read_segment(sync_end, T_est, t_u, cfg.t_chroma, Wc), W)
-        cv = chroma_upsample(read_segment(sync_end, T_est, t_v, cfg.t_chroma, Wc), W)
+        cu = chroma_upsample(read_segment(cs, sync_end, T_est, t_u, cfg.t_chroma, Wc), W)
+        cv = chroma_upsample(read_segment(cs, sync_end, T_est, t_v, cfg.t_chroma, Wc), W)
         return yuv_to_rgb(luma, cu, cv).astype(np.float32)
+
+    def read_slot(sync_end: float, T_est: float) -> list[tuple[int, np.ndarray]]:
+        """(row offset within the slot's rows, values) for every picture line of one slot."""
+        if cfg.stereo == "lines":
+            return [(0, read_line(css[0], sync_end, T_est)), (1, read_line(css[1], sync_end, T_est))]
+        if cfg.stereo == "chroma":
+            luma = read_segment(css[0], sync_end, T_est, t_y, cfg.t_pixels, W)
+            cu = chroma_upsample(read_segment(css[1], sync_end, T_est, t_y, cfg.t_chroma, Wc), W)
+            cv = chroma_upsample(read_segment(css[1], sync_end, T_est, t_y + cfg.t_chroma, cfg.t_chroma, Wc), W)
+            return [(0, yuv_to_rgb(luma, cu, cv).astype(np.float32))]
+        return [(0, read_line(css[0], sync_end, T_est))]
+
+    rows_per_slot = 2 if cfg.stereo == "lines" else 1
 
     frames: list[np.ndarray] = []
     starts: list[int] = []
@@ -291,16 +337,20 @@ def decode(
         st["from_vsync"] = from_vsync
         st["start"] = start
 
-    def put_line(values: np.ndarray, at: float):
+    def put_line(rows: list[tuple[int, np.ndarray]], at: float):
+        """Write one slot's lines; st["line"] counts slots."""
         nonlocal n_flywheel_frames
-        if st["line"] >= H:
+        if st["line"] >= S:
             emit()
             n_flywheel_frames += 1
-            carry = st["line"] - H
+            carry = st["line"] - S
             new_frame(int(at - carry * T_est), from_vsync=False)
             st["line"] = carry
-        st["cur"][st["line"]] = values
-        st["written"][st["line"]] = True
+        for k, values in rows:
+            y = st["line"] * rows_per_slot + k
+            if y < H:
+                st["cur"][y] = values
+                st["written"][y] = True
 
     locked = False
     last_end = 0.0
@@ -313,7 +363,7 @@ def decode(
             new_frame(ev.start, from_vsync=True)
             locked = True
             last_end = float(ev.end)
-            put_line(read_line(last_end, T_est), last_end)
+            put_line(read_slot(last_end, T_est), last_end)
             n_sync_lines += 1
             continue
         if not locked:
@@ -322,7 +372,7 @@ def decode(
         n = int(round(gap / T_est))
         if n < 1:
             continue  # spurious sync inside a line
-        if n > H + 2:
+        if n > S + 2:
             emit()
             locked = False
             continue
@@ -332,10 +382,10 @@ def decode(
         for k in range(1, n):
             st["line"] += 1
             at = last_end + k * step
-            put_line(read_line(at, T_est), at)
+            put_line(read_slot(at, T_est), at)
             n_flywheel_lines += 1
         st["line"] += 1
-        put_line(read_line(float(ev.end), T_est), float(ev.end))
+        put_line(read_slot(float(ev.end), T_est), float(ev.end))
         n_sync_lines += 1
         last_end = float(ev.end)
     if locked:
@@ -351,5 +401,6 @@ def decode(
         pitch=pitch,
         line_period_ratio=T_global / T_nom,
         channels=C,
+        audio_channels=cfg.audio_channels,
     )
     return DecodeResult(frames, starts, sr, stats)

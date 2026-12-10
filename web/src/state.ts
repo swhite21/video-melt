@@ -1,6 +1,6 @@
 // App-wide state: the signal format (preset + overrides) and the audio clips in memory.
 import { CoreClient } from "./core/client";
-import type { Clip, ColorMode, ConfigInfo, FormatField, Preset, SignalConfig, TapePreset } from "./types";
+import type { Clip, ColorMode, ConfigInfo, FormatField, Preset, SignalConfig, StereoMode, TapePreset } from "./types";
 
 export type Tab = "encode" | "mangle" | "decode" | "live";
 
@@ -9,6 +9,8 @@ export interface FormatChoice {
   overrides: Partial<Record<FormatField, number>>;
   /** colour mode, when it differs from the preset's */
   color?: ColorMode;
+  /** stereo mode, when it differs from the preset's */
+  stereo?: StereoMode;
 }
 
 const STORAGE_KEY = "video-melt.format.v1";
@@ -52,6 +54,7 @@ export class AppState extends EventTarget {
     for (const k of Object.keys(base)) if (!FIELDS.has(k)) delete (base as any)[k];
     const cfg = { ...base, ...this.format.overrides } as SignalConfig;
     if (this.format.color) cfg.color = this.format.color;
+    if (this.format.stereo) cfg.stereo = this.format.stereo;
     if (sampleRate) cfg.sample_rate = sampleRate;
     return cfg;
   }
@@ -61,9 +64,15 @@ export class AppState extends EventTarget {
     return this.format.color ?? this.preset().config.color ?? "mono";
   }
 
+  /** Effective stereo mode of the current format. */
+  get stereo(): StereoMode {
+    return this.format.stereo ?? this.preset().config.stereo ?? "off";
+  }
+
   async setFormat(f: FormatChoice) {
     this.format = { preset: f.preset, overrides: { ...f.overrides } };
     if (f.color && f.color !== (this.preset(f.preset).config.color ?? "mono")) this.format.color = f.color;
+    if (f.stereo && f.stereo !== (this.preset(f.preset).config.stereo ?? "off")) this.format.stereo = f.stereo;
     try {
       this.info = await this.core.configInfo(this.config());
       this.formatError = null;
@@ -83,9 +92,11 @@ export class AppState extends EventTarget {
       for (const k of FIELD_LIST) if (cfg[k] !== undefined && cfg[k] !== p.config[k]) overrides[k] = cfg[k];
       const color = cfg.color ?? "mono";
       const colorDiffers = color !== (p.config.color ?? "mono");
-      const n = Object.keys(overrides).length + (colorDiffers ? 1 : 0);
+      const stereo = cfg.stereo ?? "off";
+      const stereoDiffers = stereo !== (p.config.stereo ?? "off");
+      const n = Object.keys(overrides).length + (colorDiffers ? 1 : 0) + (stereoDiffers ? 1 : 0);
       if (n < bestN) {
-        best = { preset: p.name, overrides, ...(colorDiffers ? { color } : {}) };
+        best = { preset: p.name, overrides, ...(colorDiffers ? { color } : {}), ...(stereoDiffers ? { stereo } : {}) };
         bestN = n;
       }
     }
@@ -116,6 +127,7 @@ export class AppState extends EventTarget {
     const parts = [`--preset ${this.format.preset}`];
     for (const [k, v] of Object.entries(this.format.overrides)) parts.push(`--${k.replace(/_/g, "-")} ${v}`);
     if (this.format.color) parts.push(`--color ${this.format.color}`);
+    if (this.format.stereo) parts.push(`--stereo ${this.format.stereo}`);
     return parts.join(" ");
   }
 }
@@ -129,6 +141,7 @@ const FIELDS = new Set([
   "amplitude",
   "leader",
   "color",
+  "stereo",
 ]);
 
 export function clipDuration(c: Clip): number {

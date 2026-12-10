@@ -33,6 +33,13 @@ describe("wav", () => {
     expect(w.format?.color).toBe("yuv");
   });
 
+  it("keeps the stereo mode in the vmlt chunk", () => {
+    const stereo = { ...cfg, color: "yuv", stereo: "chroma" } as SignalConfig;
+    const w = parseWav(encodeWav([sine(100, 440, 22050), sine(100, 880, 22050)], 22050, "PCM_16", stereo))!;
+    expect(w.format?.stereo).toBe("chroma");
+    expect(w.channels).toHaveLength(2);
+  });
+
   it("works without metadata and rejects non-WAV data", () => {
     const w = parseWav(encodeWav([sine(10, 100, 8000)], 8000))!;
     expect(w.format).toBeUndefined();

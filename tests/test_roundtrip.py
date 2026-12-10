@@ -186,3 +186,113 @@ def test_color_pitch_shift_without_speed_comp_shifts_hue():
     assert u > 0.53 and v > 0.53
     fixed = decode(y, cfg, speed_comp=True).frames[-1][2:-2, 2:-2].reshape(-1, 3).mean(axis=0)
     assert np.abs(fixed - 0.5).max() < 0.05, fixed
+
+
+# --------------------------------------------------------------------------- stereo
+
+
+def test_stereo_config():
+    assert SignalConfig().stereo == "off" and SignalConfig().audio_channels == 1
+    mono, st = get_preset("cassette"), get_preset("cassette-stereo")
+    assert st.audio_channels == 2 and st.slots == mono.height // 2
+    assert np.isclose(st.t_line, mono.t_line)
+    assert st.t_frame < 0.55 * mono.t_frame  # ~2x fps
+    # luma/chroma: colour at the speed of the grey picture
+    cc = get_preset("cassette-color-stereo")
+    assert np.isclose(cc.t_frame, get_preset("cassette").t_frame)
+    with pytest.raises(ValueError):
+        get_preset("cassette", stereo="chroma")  # chroma split needs colour
+    with pytest.raises(ValueError):
+        get_preset("cassette", stereo="both")
+
+
+def test_stereo_frame_layout():
+    cfg = get_preset("cassette-stereo")
+    f = frame_frequencies(np.zeros((cfg.height, cfg.width)), cfg)
+    assert f.shape == (int(round(cfg.t_frame * cfg.sample_rate)), 2)
+    # shared timing: the sync tones are identical on both channels
+    sync = f[:, 0] < cfg.f_black
+    assert np.array_equal(sync, f[:, 1] < cfg.f_black)
+    assert np.isclose(f.max(), cfg.f_black)
+
+
+def test_stereo_needs_two_channels():
+    cfg = get_preset("cassette-stereo")
+    audio = encode_frames(_clip(cfg, 2), cfg)
+    assert audio.shape[1] == 2 and audio.dtype == np.float32
+    with pytest.raises(ValueError):
+        decode(audio[:, 0], cfg)
+
+
+@pytest.mark.parametrize("color,min_psnr", [("mono", 22), ("yuv", 20)])
+def test_stereo_lines_odd_height(color, min_psnr):
+    cfg = get_preset("cassette-stereo", width=32, height=25, color=color)
+    assert cfg.slots == 13
+    frames = _clip(cfg, 4)
+    res = decode(encode_frames(frames, cfg), cfg)
+    assert len(res.frames) == 4
+    assert np.mean([_psnr(a, b) for a, b in zip(frames, res.frames)]) > min_psnr
+
+
+def _kill_right(audio, cfg, frame_index):
+    """Replace the right channel by hiss for one frame, like a dead track (sync stays on the left)."""
+    y = audio.copy()
+    a = int((cfg.leader + frame_index * cfg.t_frame) * cfg.sample_rate)
+    b = int((cfg.leader + (frame_index + 1) * cfg.t_frame) * cfg.sample_rate)
+    y[a:b, 1] = np.random.default_rng(0).normal(0, 0.05, b - a)
+    return y
+
+
+def test_stereo_lines_right_dropout_hits_odd_lines():
+    cfg = get_preset("cassette-stereo")
+    frames = [np.full((cfg.height, cfg.width), 0.2), np.full((cfg.height, cfg.width), 0.8)]
+    res = decode(_kill_right(encode_frames(frames, cfg), cfg, 1), cfg)
+    assert len(res.frames) == 2, res.stats
+    last = res.frames[-1]
+    even, odd = last[::2, 2:-2], last[1::2, 2:-2]
+    assert abs(even.mean() - 0.8) < 0.08 and even.std() < 0.05  # left channel: even lines are fine
+    assert odd.std() > 0.2  # right channel lost: odd lines are snow
+
+
+def test_stereo_chroma_right_dropout_keeps_luma():
+    """Losing the right channel in luma/chroma mode wrecks the colour but keeps the picture."""
+    cfg = get_preset("cassette-color-stereo")
+    f = np.zeros((cfg.height, cfg.width, 3))
+    f[..., 0], f[..., 1], f[..., 2] = 0.7, 0.4, 0.4
+    f *= np.linspace(0.3, 1.0, cfg.width)[None, :, None]  # horizontal brightness ramp
+    res = decode(_kill_right(encode_frames([f, f], cfg), cfg, 1), cfg)
+    assert len(res.frames) == 2, res.stats
+    src_y = rgb_to_yuv(f)[0]
+    ok_y, ok_u, _ = rgb_to_yuv(res.frames[0])
+    bad_y, bad_u, _ = rgb_to_yuv(res.frames[1])
+    assert np.corrcoef(bad_y.ravel(), src_y.ravel())[0, 1] > 0.7  # luma (left) survives
+    assert abs(bad_u.mean() - ok_u.mean()) > 0.1  # colour (right) is noise
+
+
+@pytest.mark.parametrize("preset", ["cassette-stereo", "cassette-color-stereo"])
+def test_stereo_tape_sim_with_azimuth_still_decodes(preset):
+    cfg = get_preset(preset)
+    n = int(round(6.0 / cfg.t_frame))  # ~6 s of signal, like the mono colour test
+    frames = _clip(cfg, n)
+    y = degrade(encode_frames(frames, cfg), cfg.sample_rate,
+                TapeParams(speed=0.99, wow_depth=0.008, hiss_db=-30, dropouts_per_min=20, azimuth_ms=0.15))
+    assert y.ndim == 2 and y.shape[1] == 2
+    res = decode(y, cfg)
+    # a dropout over a VSYNC before the first lock loses that frame, as in mono
+    assert n - 2 <= len(res.frames) <= n + 1, res.stats
+    for f in res.frames:
+        assert f.shape == frames[0].shape
+        assert np.isfinite(f).all() and f.min() >= 0 and f.max() <= 1
+
+
+def test_tape_sim_mono_unchanged_by_stereo_support():
+    """The stereo tape path must not change what mono degradation produces."""
+    cfg = get_preset("cassette-lofi")
+    audio = encode_frames(_clip(cfg, 2), cfg)
+    p = TapeParams(dropouts_per_min=30)
+    mono = degrade(audio, cfg.sample_rate, p)
+    both = degrade(np.stack([audio, audio], axis=1), cfg.sample_rate, p)
+    assert len(both) == len(mono)  # one shared transport
+    # same warp: without hiss the two channels of a duplicated signal stay identical
+    quiet = degrade(np.stack([audio, audio], axis=1), cfg.sample_rate, TapeParams(hiss_db=None))
+    assert np.array_equal(quiet[:, 0], quiet[:, 1])

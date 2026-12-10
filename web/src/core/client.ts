@@ -60,25 +60,28 @@ export class CoreClient {
   encoderNew(cfg: SignalConfig) {
     return this.call<number>("encoderNew", { cfg });
   }
+  /** Leader tone: one Float32Array per audio channel. */
   encoderLeader(key: number) {
-    return this.call<Float32Array>("encoderLeader", { key });
+    return this.call<Float32Array[]>("encoderLeader", { key });
   }
-  /** `frame` is transferred (unusable afterwards). */
+  /** One frame -> one Float32Array per audio channel. `frame` is transferred (unusable afterwards). */
   encodeFrame(key: number, frame: Float32Array) {
-    return this.call<Float32Array>("encodeFrame", { key, frame }, [frame.buffer as ArrayBuffer]);
+    return this.call<Float32Array[]>("encodeFrame", { key, frame }, [frame.buffer as ArrayBuffer]);
   }
   encoderFree(key: number) {
     return this.call<null>("encoderFree", { key });
   }
-  decode(samples: Float32Array, cfg: SignalConfig, opts: DecodeOptions) {
+  /** `audio`: one Float32Array per channel — one for a mono format, two for stereo. */
+  decode(audio: Float32Array[], cfg: SignalConfig, opts: DecodeOptions) {
     return this.call<{ frames: Float32Array; starts: Float64Array; stats: DecodeStats; channels: number; ms: number }>("decode", {
-      samples,
+      audio,
       cfg,
       opts,
     });
   }
-  degrade(samples: Float32Array, sampleRate: number, params: TapeParams) {
-    return this.call<Float32Array>("degrade", { samples, sampleRate, params });
+  /** Tape-simulate one or more channels (they share one tape transport). */
+  degrade(audio: Float32Array[], sampleRate: number, params: TapeParams) {
+    return this.call<Float32Array[]>("degrade", { audio, sampleRate, params });
   }
   /** Test clip frame: W x H luma, or W x H x 3 RGB if `color`. */
   synthetic(t: number, width: number, height: number, color = false) {

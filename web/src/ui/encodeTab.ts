@@ -122,17 +122,19 @@ export function encodeTab(state: AppState): HTMLElement {
     encodeBtn.disabled = true;
     stopBtn.disabled = false;
     clear(result);
-    const chunks: Float32Array[] = [];
+    // one list of chunks per audio channel
+    const chunks: Float32Array[][] = [];
+    const add = (c: Float32Array[]) => c.forEach((x, i) => (chunks[i] ??= []).push(x));
     let key = 0;
     let stream: MediaStream | null = null;
     let n = 0;
     try {
       key = await state.core.encoderNew(cfg);
-      chunks.push(await state.core.encoderLeader(key));
+      add(await state.core.encoderLeader(key));
       const grab = new FrameGrabber(cfg.width, cfg.height, cfg.color === "yuv");
       const push = async (frame: Float32Array, label: string) => {
         if (showPreview) renderer.draw(frame, cfg.width, cfg.height);
-        chunks.push(await state.core.encodeFrame(key, frame));
+        add(await state.core.encodeFrame(key, frame));
         n++;
         status.textContent = `${label} · ${n} frames · ${fmtTime(n * tFrame)} of audio`;
       };
@@ -179,11 +181,12 @@ export function encodeTab(state: AppState): HTMLElement {
         }
       }
       if (n === 0) throw new Error("no frames were encoded");
-      chunks.push(await state.core.encoderLeader(key));
-      const samples = concatFloat32(chunks);
+      add(await state.core.encoderLeader(key));
+      const channels = chunks.map(concatFloat32);
+      const samples = channels[0];
       const name =
         source === "file" ? `${file!.name.replace(/\.[^.]+$/, "")}_${state.format.preset}` : `${source}_${state.format.preset}`;
-      const clip = state.addClip({ name, channels: [samples], sampleRate: cfg.sample_rate, format: cfg, origin: "encoded" });
+      const clip = state.addClip({ name, channels, sampleRate: cfg.sample_rate, format: cfg, origin: "encoded" });
       status.textContent = `Done: ${n} frames, ${fmtTime(samples.length / cfg.sample_rate)} of audio.`;
       result.append(clipCard(state, clip, subtypeSel.value as WavSubtype));
     } catch (err) {

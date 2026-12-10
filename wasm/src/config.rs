@@ -9,6 +9,11 @@
 //!
 //! In colour (`color: "yuv"`) each line also carries half-width chroma after the luma:
 //! `| HSYNC | porch | Y (width px) | U (chroma_width px) | V (chroma_width px) |`.
+//!
+//! Stereo (`stereo: "lines"` / `"chroma"`) uses two audio channels with identical sync
+//! tones (shared timing); only the payload after the porch differs. The time between two
+//! HSYNCs is a *slot*: in `lines` L carries line 2k and R line 2k+1 (`ceil(H/2)` slots);
+//! in `chroma` L carries Y and R carries U then V. Shorter lanes are padded with black.
 
 use serde::{Deserialize, Serialize};
 
@@ -21,6 +26,19 @@ pub enum ColorMode {
     Mono,
     /// luma + half-width U and V per line
     Yuv,
+}
+
+/// Audio channel layout. Serialised as `"off"` / `"lines"` / `"chroma"`, like Python's `stereo` string.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StereoMode {
+    /// one (mono) channel
+    #[default]
+    Off,
+    /// L carries line 2k, R carries line 2k+1
+    Lines,
+    /// L carries luma, R carries U then V (needs yuv)
+    Chroma,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -42,6 +60,7 @@ pub struct SignalConfig {
     /// seconds of black-level tone before the first / after the last frame
     pub leader: f64,
     pub color: ColorMode,
+    pub stereo: StereoMode,
 }
 
 impl Default for SignalConfig {
@@ -61,6 +80,7 @@ impl Default for SignalConfig {
             amplitude: 0.7,
             leader: 0.15,
             color: ColorMode::Mono,
+            stereo: StereoMode::Off,
         }
     }
 }
@@ -85,12 +105,36 @@ impl SignalConfig {
         if self.color == ColorMode::Yuv { self.chroma_width() as f64 / self.pixel_rate } else { 0.0 }
     }
 
+    /// Audio channels of the signal (1 = mono, 2 = stereo).
+    pub fn audio_channels(&self) -> usize {
+        if self.stereo == StereoMode::Off { 1 } else { 2 }
+    }
+
+    /// Sync slots (HSYNC periods) per frame.
+    pub fn slots(&self) -> usize {
+        if self.stereo == StereoMode::Lines { self.height.div_ceil(2) } else { self.height }
+    }
+
+    /// Duration of the longest lane's payload after the porch.
+    pub fn t_payload(&self) -> f64 {
+        if self.stereo == StereoMode::Chroma {
+            self.t_pixels().max(2.0 * self.t_chroma())
+        } else {
+            self.t_pixels() + 2.0 * self.t_chroma()
+        }
+    }
+
+    /// Duration of one slot: HSYNC to HSYNC (one line in mono).
     pub fn t_line(&self) -> f64 {
+        if self.stereo == StereoMode::Chroma {
+            return self.t_hsync + self.t_porch + self.t_payload();
+        }
+        // same summation order as Python (and as before stereo existed)
         self.t_hsync + self.t_porch + self.t_pixels() + 2.0 * self.t_chroma()
     }
 
     pub fn t_frame(&self) -> f64 {
-        self.t_vsync + self.height as f64 * self.t_line()
+        self.t_vsync + self.slots() as f64 * self.t_line()
     }
 
     /// Frames per second of audio when frames are sent back to back.
@@ -134,6 +178,9 @@ impl SignalConfig {
         if self.t_vsync < 3.0 * self.t_hsync {
             return Err("t_vsync should be at least 3x t_hsync so it is distinguishable".into());
         }
+        if self.stereo == StereoMode::Chroma && self.color != ColorMode::Yuv {
+            return Err("stereo 'chroma' needs color 'yuv'".into());
+        }
         // Extra guards for the browser (the Python CLI would just run out of memory).
         if self.width > 2048 || self.height > 2048 {
             return Err("width/height must be <= 2048".into());
@@ -149,9 +196,14 @@ impl SignalConfig {
 
     pub fn describe(&self) -> String {
         let colour = if self.color == ColorMode::Yuv { " | colour (yuv)" } else { "" };
+        let stereo = match self.stereo {
+            StereoMode::Off => "",
+            StereoMode::Lines => " | stereo (lines)",
+            StereoMode::Chroma => " | stereo (luma/chroma)",
+        };
         format!(
             "{}x{} @ {} Hz | vsync {:.0} Hz, hsync {:.0} Hz, black..white {:.0}..{:.0} Hz | \
-             {:.0} px/s, line {:.2} ms, frame {:.3} s ({:.2} fps){}",
+             {:.0} px/s, line {:.2} ms, frame {:.3} s ({:.2} fps){}{}",
             self.width,
             self.height,
             self.sample_rate,
@@ -163,7 +215,8 @@ impl SignalConfig {
             self.t_line() * 1000.0,
             self.t_frame(),
             self.realtime_fps(),
-            colour
+            colour,
+            stereo
         )
     }
 
@@ -212,6 +265,24 @@ pub fn presets() -> Vec<(&'static str, SignalConfig)> {
         ("cassette-color", SignalConfig { width: 48, height: 36, color: ColorMode::Yuv, ..SignalConfig::default() }),
         // Colour for a clean digital path: ~1.4 fps.
         ("clean-color", SignalConfig { color: ColorMode::Yuv, ..clean(96, 72, 0.0015, 0.0005, 0.015) }),
+        // Stereo, L/R carry alternate lines: cassette picture at ~2 fps.
+        ("cassette-stereo", SignalConfig { stereo: StereoMode::Lines, ..SignalConfig::default() }),
+        // Stereo, L = luma, R = chroma: full cassette-size colour at mono speed (~1.0 s per frame).
+        (
+            "cassette-color-stereo",
+            SignalConfig { color: ColorMode::Yuv, stereo: StereoMode::Chroma, ..SignalConfig::default() },
+        ),
+        // Stereo lines on a clean path: ~4.3 fps.
+        ("clean-stereo", SignalConfig { stereo: StereoMode::Lines, ..clean(96, 72, 0.0015, 0.0005, 0.015) }),
+        // Stereo luma/chroma on a clean path: ~2.2 fps colour.
+        (
+            "clean-color-stereo",
+            SignalConfig {
+                color: ColorMode::Yuv,
+                stereo: StereoMode::Chroma,
+                ..clean(96, 72, 0.0015, 0.0005, 0.015)
+            },
+        ),
     ]
 }
 

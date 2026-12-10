@@ -10,7 +10,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .core import PRESETS, SignalConfig, decode, get_preset, iter_encode
+from .core import PRESETS, STEREO_MODES, SignalConfig, decode, get_preset, iter_encode
 
 
 def _add_signal_args(p: argparse.ArgumentParser) -> None:
@@ -25,6 +25,9 @@ def _add_signal_args(p: argparse.ArgumentParser) -> None:
     g.add_argument("--f-black", type=float)
     g.add_argument("--f-white", type=float)
     g.add_argument("--color", choices=["mono", "yuv"], help="yuv: colour (luma + half-width chroma per line)")
+    g.add_argument("--stereo", choices=list(STEREO_MODES),
+                   help="two-channel audio: lines (L/R carry alternate lines, ~2x fps) or "
+                        "chroma (L = luma, R = colour; needs --color yuv)")
 
 
 def _cfg(a: argparse.Namespace, sample_rate: int | None = None) -> SignalConfig:
@@ -34,7 +37,7 @@ def _cfg(a: argparse.Namespace, sample_rate: int | None = None) -> SignalConfig:
         sample_rate=sample_rate or a.sample_rate,
         pixel_rate=a.pixel_rate,
         f_vsync=a.f_vsync, f_hsync=a.f_hsync, f_black=a.f_black, f_white=a.f_white,
-        color=a.color,
+        color=a.color, stereo=a.stereo,
     )
 
 
@@ -55,7 +58,7 @@ def cmd_encode(a: argparse.Namespace) -> int:
                              max_frames=a.max_frames, duration=a.duration)
     n_frames = -2  # leader + trailer chunks
     total = 0
-    with sf.SoundFile(a.output, "w", samplerate=cfg.sample_rate, channels=1, subtype=a.subtype) as f:
+    with sf.SoundFile(a.output, "w", samplerate=cfg.sample_rate, channels=cfg.audio_channels, subtype=a.subtype) as f:
         for chunk in iter_encode(frames, cfg):
             f.write(chunk)
             n_frames += 1
@@ -67,11 +70,20 @@ def cmd_encode(a: argparse.Namespace) -> int:
 
 
 def cmd_decode(a: argparse.Namespace) -> int:
-    from .io import read_wav, upscale, write_video
+    from .io import pick_channel, read_audio, upscale, write_video
 
-    x, sr = read_wav(a.input, a.channel)
+    data, sr = read_audio(a.input)
     cfg = _cfg(a, sample_rate=sr)
     print(f"[decode] {cfg.describe()}", file=sys.stderr)
+    if cfg.audio_channels == 2:
+        if data.shape[1] < 2:
+            print("[decode] this is a stereo format, but the file has one channel", file=sys.stderr)
+            return 1
+        if a.channel != "mix":
+            print("[decode] --channel is ignored for stereo formats", file=sys.stderr)
+        x = data[:, :2]
+    else:
+        x = pick_channel(data, a.channel)
     res = decode(x, cfg, hold=not a.no_hold, speed_comp=not a.no_speed_comp, smooth=a.smooth)
     print(f"[decode] stats: {json.dumps({k: round(v, 4) if isinstance(v, float) else v for k, v in res.stats.items()})}",
           file=sys.stderr)
@@ -135,7 +147,7 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("input", help="input audio file (wav/flac/aiff...)")
     d.add_argument("-o", "--output", help="output .mp4")
     d.add_argument("--frames-dir", help="also dump decoded frames as PNGs here")
-    d.add_argument("--channel", default="mix", help="mix | left | right | <index>")
+    d.add_argument("--channel", default="mix", help="mix | left | right | <index> (mono formats only)")
     d.add_argument("--no-hold", action="store_true", help="missing lines go black instead of keeping the old frame")
     d.add_argument("--no-speed-comp", action="store_true", help="don't correct brightness for pitch/speed shift")
     d.add_argument("--smooth", type=float, default=1.0, help="frequency smoothing in pixels (higher = softer)")
@@ -158,7 +170,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_signal_args(tx)
     rx = lsub.add_parser("rx", help="audio input device -> decoded preview window")
     rx.add_argument("--device", help="input device index or name")
-    rx.add_argument("--channel", type=int, default=0)
+    rx.add_argument("--channel", type=int, default=0, help="input channel (mono formats only)")
     rx.add_argument("--smooth", type=float, default=1.0)
     _add_signal_args(rx)
     lsub.add_parser("devices", help="list audio devices")
