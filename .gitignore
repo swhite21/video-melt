@@ -11,3 +11,12 @@ dist/
 *.mp4
 out/
 previews/
+
+# Rust / wasm
+wasm/target/
+wasm/tests/fixtures/
+
+# web app
+node_modules/
+web/dist/
+web/src/wasm-pkg/
