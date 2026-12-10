@@ -1,7 +1,7 @@
-// Video -> W x H luminance frames, like io.to_luma(): downscale, then BT.601 grey
-// (cv2.COLOR_BGR2GRAY weights).
+// Video -> encoder frames, like io.to_frame(): downscale, then either BT.601 grey
+// (cv2.COLOR_BGR2GRAY weights; W x H values) or RGB (W x H x 3 interleaved values).
 
-export class LumaGrabber {
+export class FrameGrabber {
   private canvas: HTMLCanvasElement;
   private ctx: CanvasRenderingContext2D;
   private mid: HTMLCanvasElement;
@@ -10,6 +10,7 @@ export class LumaGrabber {
   constructor(
     readonly width: number,
     readonly height: number,
+    readonly color = false,
   ) {
     this.canvas = document.createElement("canvas");
     this.canvas.width = width;
@@ -30,8 +31,18 @@ export class LumaGrabber {
     this.midCtx.drawImage(source, 0, 0, this.mid.width, this.mid.height);
     this.ctx.drawImage(this.mid, 0, 0, this.width, this.height);
     const px = this.ctx.getImageData(0, 0, this.width, this.height).data;
-    const out = new Float32Array(this.width * this.height);
-    for (let i = 0, j = 0; i < out.length; i++, j += 4) {
+    const n = this.width * this.height;
+    if (this.color) {
+      const out = new Float32Array(n * 3);
+      for (let i = 0, j = 0; i < n; i++, j += 4) {
+        out[i * 3] = px[j] / 255;
+        out[i * 3 + 1] = px[j + 1] / 255;
+        out[i * 3 + 2] = px[j + 2] / 255;
+      }
+      return out;
+    }
+    const out = new Float32Array(n);
+    for (let i = 0, j = 0; i < n; i++, j += 4) {
       out[i] = Math.round(0.299 * px[j] + 0.587 * px[j + 1] + 0.114 * px[j + 2]) / 255;
     }
     return out;

@@ -1,7 +1,7 @@
 // 1 · Encode: video file / webcam / synthetic clip -> FM raster audio (WAV).
 import { concatFloat32, type WavSubtype } from "../audio/wav";
-import { LumaRenderer } from "../gl/renderer";
-import { LumaGrabber, listDevices, openWebcam, stopStream } from "../media/capture";
+import { FrameRenderer } from "../gl/renderer";
+import { FrameGrabber, listDevices, openWebcam, stopStream } from "../media/capture";
 import { detectFps, frameTimes, openVideoFile, seek } from "../media/fileFrames";
 import type { AppState } from "../state";
 import { clipCard } from "./clips";
@@ -99,7 +99,7 @@ export function encodeTab(state: AppState): HTMLElement {
 
   // ---- run
   const canvas = h("canvas", { class: "screen", width: 512, height: 384, "aria-label": "Encoder preview" });
-  const renderer = new LumaRenderer(canvas);
+  const renderer = new FrameRenderer(canvas);
   const progress = h("progress", { max: 1, value: 0 });
   const status = h("p", { class: "status" }, "Ready.");
   const result = h("div", { class: "result-slot" });
@@ -129,7 +129,7 @@ export function encodeTab(state: AppState): HTMLElement {
     try {
       key = await state.core.encoderNew(cfg);
       chunks.push(await state.core.encoderLeader(key));
-      const grab = new LumaGrabber(cfg.width, cfg.height);
+      const grab = new FrameGrabber(cfg.width, cfg.height, cfg.color === "yuv");
       const push = async (frame: Float32Array, label: string) => {
         if (showPreview) renderer.draw(frame, cfg.width, cfg.height);
         chunks.push(await state.core.encodeFrame(key, frame));
@@ -141,7 +141,7 @@ export function encodeTab(state: AppState): HTMLElement {
         const total = maxFrames ?? Math.floor((duration ?? 10) / tFrame);
         progress.max = total;
         for (let i = 0; i < total && !stopRequested; i++) {
-          await push(await state.core.synthetic(i * tFrame, cfg.width, cfg.height), "Test clip");
+          await push(await state.core.synthetic(i * tFrame, cfg.width, cfg.height, cfg.color === "yuv"), "Test clip");
           progress.value = i + 1;
         }
       } else if (source === "file") {

@@ -23,6 +23,29 @@ export function signalFormatPanel(state: AppState): HTMLElement {
   const presetDesc = h("p", { class: "muted small" });
   const summary = h("div", { class: "format-summary" });
   const error = h("p", { class: "error", hidden: true });
+
+  // Mono / Colour: a first-class switch, not an advanced override
+  const colorBox = h(
+    "div",
+    { class: "segmented", role: "radiogroup", "aria-label": "Picture" },
+    ...(
+      [
+        ["mono", "Mono"],
+        ["yuv", "Colour"],
+      ] as const
+    ).map(([value, label]) =>
+      h(
+        "button",
+        {
+          type: "button",
+          role: "radio",
+          "data-value": value,
+          onclick: () => state.setFormat({ ...state.format, color: value }),
+        },
+        label,
+      ),
+    ),
+  );
   const cli = h("code", { class: "cli" });
 
   const inputs = {} as Record<FormatField, HTMLInputElement>;
@@ -34,12 +57,12 @@ export function signalFormatPanel(state: AppState): HTMLElement {
       const v = readNumber(i);
       if (v === null || v === state.preset().config[k]) delete overrides[k];
       else overrides[k] = v;
-      state.setFormat({ preset: state.format.preset, overrides });
+      state.setFormat({ ...state.format, overrides });
     });
     inputs[k] = i;
     grid.append(h("label", { class: "field compact" }, h("span", { class: "field-label" }, LABELS[k][0]), i, h("small", null, LABELS[k][1])));
   }
-  const reset = button("Reset to preset", () => state.setFormat({ preset: state.format.preset, overrides: {} }), "link");
+  const reset = button("Reset to preset", () => state.setFormat({ preset: state.format.preset, overrides: {}, color: state.format.color }), "link");
 
   const details = h("details", { class: "advanced" }, h("summary", null, "Advanced"), grid, reset);
 
@@ -47,6 +70,7 @@ export function signalFormatPanel(state: AppState): HTMLElement {
     presetSel.value = state.format.preset;
     const p = state.preset();
     presetDesc.textContent = PRESET_NOTES[p.name] ?? "";
+    for (const b of colorBox.querySelectorAll("button")) b.setAttribute("aria-checked", String(b.dataset.value === state.color));
     for (const k of FORMAT_FIELDS) {
       const ov = state.format.overrides[k];
       inputs[k].placeholder = String(p.config[k]);
@@ -63,6 +87,7 @@ export function signalFormatPanel(state: AppState): HTMLElement {
         stat(`${c.realtime_fps.toFixed(2)}`, "fps"),
         stat(`${(c.sample_rate / 1000).toFixed(1)} kHz`, "sample rate"),
         stat(`${(c.f_vsync / 1000).toFixed(1)}–${(c.f_white / 1000).toFixed(1)} kHz`, "band"),
+        stat(c.color === "yuv" ? "colour" : "mono", "picture mode"),
       );
     }
     error.hidden = !state.formatError;
@@ -78,6 +103,7 @@ export function signalFormatPanel(state: AppState): HTMLElement {
     h("h2", { id: "fmt-title" }, "Signal format"),
     h("label", { class: "field" }, h("span", { class: "field-label" }, "Preset"), presetSel),
     presetDesc,
+    h("div", { class: "field" }, h("span", { class: "field-label" }, "Picture"), colorBox),
     summary,
     error,
     details,
@@ -100,4 +126,6 @@ const PRESET_NOTES: Record<string, string> = {
   clean: "Clean digital path (DAW, lossless file). Turns to noise on tape.",
   "clean-fast": "Small, fast picture for a clean digital path.",
   "clean-hires": "Bigger picture, ~1 s per frame. Clean path only.",
+  "cassette-color": "Colour for cassette: each line sends luma, then half-width chroma. ~1 s per frame.",
+  "clean-color": "Colour for a clean digital path, ~1.4 fps.",
 };

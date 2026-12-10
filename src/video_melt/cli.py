@@ -24,6 +24,7 @@ def _add_signal_args(p: argparse.ArgumentParser) -> None:
     g.add_argument("--f-hsync", type=float)
     g.add_argument("--f-black", type=float)
     g.add_argument("--f-white", type=float)
+    g.add_argument("--color", choices=["mono", "yuv"], help="yuv: colour (luma + half-width chroma per line)")
 
 
 def _cfg(a: argparse.Namespace, sample_rate: int | None = None) -> SignalConfig:
@@ -33,6 +34,7 @@ def _cfg(a: argparse.Namespace, sample_rate: int | None = None) -> SignalConfig:
         sample_rate=sample_rate or a.sample_rate,
         pixel_rate=a.pixel_rate,
         f_vsync=a.f_vsync, f_hsync=a.f_hsync, f_black=a.f_black, f_white=a.f_white,
+        color=a.color,
     )
 
 
@@ -40,13 +42,14 @@ def cmd_encode(a: argparse.Namespace) -> int:
     import soundfile as sf
 
     from .io import read_frames
-    from .synthetic import synthetic_frame
+    from .synthetic import synthetic_frame, synthetic_frame_rgb
 
     cfg = _cfg(a)
     print(f"[encode] {cfg.describe()}", file=sys.stderr)
     if a.source == "synthetic":
         n = a.max_frames or int((a.duration or 10.0) / cfg.t_frame)
-        frames = (synthetic_frame(i * cfg.t_frame, cfg.width, cfg.height) for i in range(n))
+        synth = synthetic_frame_rgb if cfg.color == "yuv" else synthetic_frame
+        frames = (synth(i * cfg.t_frame, cfg.width, cfg.height) for i in range(n))
     else:
         frames = read_frames(a.source, cfg, mode=a.mode, every=a.every, start=a.start,
                              max_frames=a.max_frames, duration=a.duration)

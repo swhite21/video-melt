@@ -12,6 +12,14 @@ Pixel luminance v in [0, 1] maps linearly to f_black + v * (f_white - f_black).
 The VSYNC tone is immediately followed by line 0's HSYNC, so the decoder sees
 one long "below black" run whose end marks the start of line 0's porch.
 Ordering of frequencies: f_vsync < f_hsync < f_black < f_white.
+
+Colour (``color="yuv"``) keeps the same mono channel and sync structure; each line
+carries reduced-width chroma after the luma::
+
+    line = | HSYNC | porch | Y (width px) | U (chroma_width px) | V (chroma_width px) |
+
+Y, U and V are full-range BT.601 in [0, 1] (neutral chroma = 0.5) and use the same
+black..white frequency mapping as luma, so chroma never reaches the sync band.
 """
 
 from __future__ import annotations
@@ -34,6 +42,7 @@ class SignalConfig:
     t_vsync: float = 0.030
     amplitude: float = 0.7
     leader: float = 0.15  # seconds of black-level tone before the first / after the last frame
+    color: str = "mono"  # "mono" (luma only) or "yuv" (luma + half-width U, V per line)
 
     # ---- derived timing -------------------------------------------------
     @property
@@ -41,8 +50,23 @@ class SignalConfig:
         return self.width / self.pixel_rate
 
     @property
+    def channels(self) -> int:
+        """Values per pixel in frames given to / returned by the core (1 = luma, 3 = RGB)."""
+        return 3 if self.color == "yuv" else 1
+
+    @property
+    def chroma_width(self) -> int:
+        """Pixels per chroma (U or V) segment in yuv mode."""
+        return max(1, self.width // 2)
+
+    @property
+    def t_chroma(self) -> float:
+        """Duration of one chroma segment (0 in mono mode)."""
+        return self.chroma_width / self.pixel_rate if self.color == "yuv" else 0.0
+
+    @property
     def t_line(self) -> float:
-        return self.t_hsync + self.t_porch + self.t_pixels
+        return self.t_hsync + self.t_porch + self.t_pixels + 2 * self.t_chroma
 
     @property
     def t_frame(self) -> float:
@@ -78,6 +102,8 @@ class SignalConfig:
             raise ValueError("width/height must be >= 2")
         if self.t_vsync < 3 * self.t_hsync:
             raise ValueError("t_vsync should be at least 3x t_hsync so it is distinguishable")
+        if self.color not in COLOR_MODES:
+            raise ValueError(f"color must be one of {COLOR_MODES}")
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -91,8 +117,11 @@ class SignalConfig:
             f"black..white {self.f_black:.0f}..{self.f_white:.0f} Hz | "
             f"{self.pixel_rate:.0f} px/s, line {self.t_line * 1000:.2f} ms, "
             f"frame {self.t_frame:.3f} s ({self.realtime_fps:.2f} fps)"
+            + (" | colour (yuv)" if self.color == "yuv" else "")
         )
 
+
+COLOR_MODES = ("mono", "yuv")
 
 PRESETS: dict[str, SignalConfig] = {
     # Survives a cassette deck: all energy roughly between 0.5 and 7 kHz.
@@ -140,6 +169,23 @@ PRESETS: dict[str, SignalConfig] = {
         t_hsync=0.0012,
         t_porch=0.0004,
         t_vsync=0.012,
+    ),
+    # Colour for cassette: luma + half-width chroma per line, ~1.0 s per frame.
+    "cassette-color": SignalConfig(width=48, height=36, color="yuv"),
+    # Colour for a clean digital path: ~1.4 fps.
+    "clean-color": SignalConfig(
+        width=96,
+        height=72,
+        sample_rate=48000,
+        f_vsync=1000.0,
+        f_hsync=1500.0,
+        f_black=2000.0,
+        f_white=9000.0,
+        pixel_rate=24000.0,
+        t_hsync=0.0015,
+        t_porch=0.0005,
+        t_vsync=0.015,
+        color="yuv",
     ),
 }
 

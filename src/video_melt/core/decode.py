@@ -23,6 +23,7 @@ from dataclasses import dataclass, field, replace
 
 import numpy as np
 
+from .color import chroma_upsample, yuv_to_rgb
 from .config import SignalConfig
 
 
@@ -181,7 +182,7 @@ def estimate_line_period(events: list[SyncEvent], cfg: SignalConfig) -> float:
 
 @dataclass
 class DecodeResult:
-    frames: list[np.ndarray]  # each (height, width) float32 in [0, 1]
+    frames: list[np.ndarray]  # each (height, width) float32 in [0, 1]; (height, width, 3) RGB in yuv mode
     frame_starts: list[int]  # sample index where each frame began
     sample_rate: int
     stats: dict = field(default_factory=dict)
@@ -232,25 +233,41 @@ def decode(
     cs = np.concatenate(([0.0], np.cumsum(freq)))
     grid = np.arange(N + 1, dtype=np.float64)
     fb, fspan = fcfg.f_black, fcfg.f_white - fcfg.f_black
-    # sample the central part of each pixel cell: less smear from neighbours and
-    # from the next line's sync pulse bleeding into the last pixel
-    centre = (np.arange(W) + 0.5) / W
-    half = 0.3 / W
+    color = cfg.color == "yuv"
+    C = cfg.channels
+    Wc = cfg.chroma_width
+    t_y = cfg.t_porch  # luma starts after the porch
+    t_u = t_y + cfg.t_pixels
+    t_v = t_u + cfg.t_chroma
 
-    def read_line(sync_end: float, T_est: float) -> np.ndarray:
+    def read_segment(sync_end: float, T_est: float, offset: float, dur: float, n_cells: int) -> np.ndarray:
+        """Mean value of each of n_cells cells of the segment starting `offset` s after the sync."""
+        # sample the central part of each pixel cell: less smear from neighbours and
+        # from the next segment's (or line's sync pulse) bleeding into the last pixel
+        centre = (np.arange(n_cells) + 0.5) / n_cells
+        half = 0.3 / n_cells
         sc = T_est / T_nom
-        start = sync_end + cfg.t_porch * sr * sc
-        span = cfg.t_pixels * sr * sc
+        start = sync_end + offset * sr * sc
+        span = dur * sr * sc
         a = np.clip(start + span * (centre - half), 0, N)
         b = np.clip(start + span * (centre + half), 0, N)
         widths = b - a
         diff = np.interp(b, grid, cs) - np.interp(a, grid, cs)
         means = np.where(widths > 1e-9, diff / np.maximum(widths, 1e-9), fb)
-        return np.clip((means - fb) / fspan, 0.0, 1.0).astype(np.float32)
+        return np.clip((means - fb) / fspan, 0.0, 1.0)
+
+    def read_line(sync_end: float, T_est: float) -> np.ndarray:
+        luma = read_segment(sync_end, T_est, t_y, cfg.t_pixels, W)
+        if not color:
+            return luma.astype(np.float32)
+        cu = chroma_upsample(read_segment(sync_end, T_est, t_u, cfg.t_chroma, Wc), W)
+        cv = chroma_upsample(read_segment(sync_end, T_est, t_v, cfg.t_chroma, Wc), W)
+        return yuv_to_rgb(luma, cu, cv).astype(np.float32)
 
     frames: list[np.ndarray] = []
     starts: list[int] = []
-    prev = np.zeros((H, W), dtype=np.float32)
+    shape = (H, W, C) if color else (H, W)
+    prev = np.zeros(shape, dtype=np.float32)
     st = dict(cur=None, written=None, line=0, from_vsync=False, start=0)
     n_flywheel_lines = 0
     n_flywheel_frames = 0
@@ -268,7 +285,7 @@ def decode(
         st["cur"] = None
 
     def new_frame(start: int, from_vsync: bool):
-        st["cur"] = prev.copy() if hold else np.zeros((H, W), dtype=np.float32)
+        st["cur"] = prev.copy() if hold else np.zeros(shape, dtype=np.float32)
         st["written"] = np.zeros(H, dtype=bool)
         st["line"] = 0
         st["from_vsync"] = from_vsync
@@ -333,5 +350,6 @@ def decode(
         flywheel_frames=n_flywheel_frames,
         pitch=pitch,
         line_period_ratio=T_global / T_nom,
+        channels=C,
     )
     return DecodeResult(frames, starts, sr, stats)

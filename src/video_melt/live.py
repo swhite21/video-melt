@@ -66,7 +66,8 @@ def receive(cfg: SignalConfig, device=None, scale: int = 8, smooth: float = 1.0,
                 buf_len[0] -= len(buf.popleft())
 
     print(f"[live rx] {cfg.describe()}  (q to stop)")
-    shown = np.zeros((cfg.height, cfg.width), dtype=np.float32)
+    shape = (cfg.height, cfg.width, 3) if cfg.color == "yuv" else (cfg.height, cfg.width)
+    shown = np.zeros(shape, dtype=np.float32)
     with sd.InputStream(samplerate=sr, channels=max(1, channel + 1), dtype="float32",
                         device=device, callback=callback):
         while True:

@@ -1,12 +1,14 @@
 // App-wide state: the signal format (preset + overrides) and the audio clips in memory.
 import { CoreClient } from "./core/client";
-import type { Clip, ConfigInfo, FormatField, Preset, SignalConfig, TapePreset } from "./types";
+import type { Clip, ColorMode, ConfigInfo, FormatField, Preset, SignalConfig, TapePreset } from "./types";
 
 export type Tab = "encode" | "mangle" | "decode" | "live";
 
 export interface FormatChoice {
   preset: string;
   overrides: Partial<Record<FormatField, number>>;
+  /** colour mode, when it differs from the preset's */
+  color?: ColorMode;
 }
 
 const STORAGE_KEY = "video-melt.format.v1";
@@ -49,12 +51,19 @@ export class AppState extends EventTarget {
     const base = { ...this.preset().config };
     for (const k of Object.keys(base)) if (!FIELDS.has(k)) delete (base as any)[k];
     const cfg = { ...base, ...this.format.overrides } as SignalConfig;
+    if (this.format.color) cfg.color = this.format.color;
     if (sampleRate) cfg.sample_rate = sampleRate;
     return cfg;
   }
 
+  /** Effective colour mode of the current format. */
+  get color(): ColorMode {
+    return this.format.color ?? this.preset().config.color ?? "mono";
+  }
+
   async setFormat(f: FormatChoice) {
     this.format = { preset: f.preset, overrides: { ...f.overrides } };
+    if (f.color && f.color !== (this.preset(f.preset).config.color ?? "mono")) this.format.color = f.color;
     try {
       this.info = await this.core.configInfo(this.config());
       this.formatError = null;
@@ -72,9 +81,11 @@ export class AppState extends EventTarget {
     for (const p of this.presets) {
       const overrides: FormatChoice["overrides"] = {};
       for (const k of FIELD_LIST) if (cfg[k] !== undefined && cfg[k] !== p.config[k]) overrides[k] = cfg[k];
-      const n = Object.keys(overrides).length;
+      const color = cfg.color ?? "mono";
+      const colorDiffers = color !== (p.config.color ?? "mono");
+      const n = Object.keys(overrides).length + (colorDiffers ? 1 : 0);
       if (n < bestN) {
-        best = { preset: p.name, overrides };
+        best = { preset: p.name, overrides, ...(colorDiffers ? { color } : {}) };
         bestN = n;
       }
     }
@@ -104,6 +115,7 @@ export class AppState extends EventTarget {
   cliFlags(): string {
     const parts = [`--preset ${this.format.preset}`];
     for (const [k, v] of Object.entries(this.format.overrides)) parts.push(`--${k.replace(/_/g, "-")} ${v}`);
+    if (this.format.color) parts.push(`--color ${this.format.color}`);
     return parts.join(" ");
   }
 }
@@ -116,6 +128,7 @@ const FIELDS = new Set([
   "t_vsync",
   "amplitude",
   "leader",
+  "color",
 ]);
 
 export function clipDuration(c: Clip): number {

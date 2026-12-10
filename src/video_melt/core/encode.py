@@ -6,20 +6,31 @@ from typing import Iterable, Iterator
 
 import numpy as np
 
+from .color import box_downsample, rgb_to_yuv
 from .config import SignalConfig
 
 
 def frame_frequencies(frame: np.ndarray, cfg: SignalConfig) -> np.ndarray:
     """Instantaneous-frequency track (Hz, one value per sample) for one frame.
 
-    `frame` is a (height, width) array of luminance in [0, 1].
+    `frame` is a (height, width) array of luminance in [0, 1], or for
+    ``cfg.color == "yuv"`` a (height, width, 3) RGB array in [0, 1].
     Segment boundaries are placed on a continuous time axis and rounded, so
     fractional durations do not accumulate drift within a frame.
     """
     frame = np.asarray(frame, dtype=np.float64)
-    if frame.shape != (cfg.height, cfg.width):
-        raise ValueError(f"frame shape {frame.shape} != {(cfg.height, cfg.width)}")
+    color = cfg.color == "yuv"
+    want = (cfg.height, cfg.width, 3) if color else (cfg.height, cfg.width)
+    if frame.shape != want:
+        raise ValueError(f"frame shape {frame.shape} != {want}")
     frame = np.clip(frame, 0.0, 1.0)
+    if color:
+        luma, cu, cv = rgb_to_yuv(frame)
+        wc = cfg.chroma_width
+        cu = np.stack([box_downsample(r, wc) for r in cu])
+        cv = np.stack([box_downsample(r, wc) for r in cv])
+    else:
+        luma = frame
     sr = cfg.sample_rate
     n_total = int(round(cfg.t_frame * sr))
     out = np.empty(n_total, dtype=np.float64)
@@ -28,25 +39,33 @@ def frame_frequencies(frame: np.ndarray, cfg: SignalConfig) -> np.ndarray:
         return min(n_total, int(round(t * sr)))
 
     span = cfg.f_white - cfg.f_black
+
+    def segment(t: float, dur: float, row: np.ndarray) -> float:
+        """Write one pixel segment starting at time t; returns the end time."""
+        a, b = idx(t), idx(t + dur)
+        n = b - a
+        if n > 0:
+            # sample the line at the centre of each audio sample, linear interp between pixels
+            w = len(row)
+            u = (np.arange(n) + 0.5) / n * w - 0.5
+            out[a:b] = cfg.f_black + span * np.interp(u, np.arange(w), row)
+        return t + dur
+
     t = 0.0
     a, b = idx(t), idx(t + cfg.t_vsync)
     out[a:b] = cfg.f_vsync
     t += cfg.t_vsync
-    xp = np.arange(cfg.width)
-    for row in frame:
+    for y, row in enumerate(luma):
         a, b = idx(t), idx(t + cfg.t_hsync)
         out[a:b] = cfg.f_hsync
         t += cfg.t_hsync
         a, b = idx(t), idx(t + cfg.t_porch)
         out[a:b] = cfg.f_black
         t += cfg.t_porch
-        a, b = idx(t), idx(t + cfg.t_pixels)
-        n = b - a
-        if n > 0:
-            # sample the line at the centre of each audio sample, linear interp between pixels
-            u = (np.arange(n) + 0.5) / n * cfg.width - 0.5
-            out[a:b] = cfg.f_black + span * np.interp(u, xp, row)
-        t += cfg.t_pixels
+        t = segment(t, cfg.t_pixels, row)
+        if color:
+            t = segment(t, cfg.t_chroma, cu[y])
+            t = segment(t, cfg.t_chroma, cv[y])
     return out
 
 
@@ -93,5 +112,6 @@ def iter_encode(frames: Iterable[np.ndarray], cfg: SignalConfig) -> Iterator[np.
 
 
 def encode_frames(frames: Iterable[np.ndarray], cfg: SignalConfig) -> np.ndarray:
-    """Encode an iterable of (H, W) luminance frames into one mono float32 signal."""
+    """Encode an iterable of (H, W) luminance frames (or (H, W, 3) RGB frames in
+    yuv mode) into one mono float32 signal."""
     return np.concatenate(list(iter_encode(frames, cfg)))

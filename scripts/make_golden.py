@@ -35,7 +35,7 @@ def save(name: str, arr, dtype) -> str:
 
 def decode_case(case: str, audio: np.ndarray, cfg, **opts) -> dict:
     res = decode(audio, cfg, **opts)
-    frames = np.stack(res.frames) if res.frames else np.zeros((0, cfg.height, cfg.width), np.float32)
+    frames = np.stack(res.frames) if res.frames else np.zeros((0, cfg.height, cfg.width, cfg.channels), np.float32)
     return dict(
         name=case,
         config=asdict(cfg),
@@ -54,7 +54,7 @@ def main() -> int:
 
     # --- encode parity + clean decode, every preset -----------------------------------
     for name, cfg in PRESETS.items():
-        frames = synthetic_clip(4, cfg.width, cfg.height, fps=cfg.realtime_fps)
+        frames = synthetic_clip(4, cfg.width, cfg.height, fps=cfg.realtime_fps, color=cfg.color == "yuv")
         audio = encode_frames(frames, cfg)
         manifest["encode"].append(dict(
             name=name,
@@ -90,6 +90,14 @@ def main() -> int:
     trashed = TapeParams(speed=0.985, wow_depth=0.012, flutter_depth=0.004, drift_depth=0.006, hiss_db=-22,
                          dropouts_per_min=25, dropout_ms=(30, 600), lowpass_hz=6000, saturation=3.0)
     manifest["decode"].append(decode_case("dec_tape_trashed", degrade(audio, cfg.sample_rate, trashed), cfg))
+
+    # --- colour through the Python tape sim, and with speed comp off ----------------------
+    cfg = PRESETS["cassette-color"]
+    frames = synthetic_clip(6, cfg.width, cfg.height, fps=cfg.realtime_fps, color=True)
+    worn = degrade(encode_frames(frames, cfg), cfg.sample_rate,
+                   TapeParams(speed=0.99, wow_depth=0.008, hiss_db=-30, dropouts_per_min=20))
+    manifest["decode"].append(decode_case("dec_color_tape", worn, cfg))
+    manifest["decode"].append(decode_case("dec_color_tape_nocomp", worn, cfg, speed_comp=False))
 
     # --- long signal: blockwise analytic signal path ------------------------------------
     cfg = PRESETS["clean-fast"]

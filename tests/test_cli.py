@@ -37,3 +37,23 @@ def test_cli_synthetic_source(tmp_path):
     assert main(["encode", "synthetic", "-o", str(wav), "--preset", "clean-fast", "--max-frames", "5"]) == 0
     assert main(["decode", str(wav), "--preset", "clean-fast", "--frames-dir", str(tmp_path / "f")]) == 0
     assert len(list((tmp_path / "f").glob("*.png"))) == 5
+
+
+def test_cli_color(tmp_path):
+    wav = tmp_path / "c.wav"
+    assert main(["encode", "synthetic", "-o", str(wav), "--preset", "cassette-color", "--max-frames", "3"]) == 0
+    out = tmp_path / "c.mp4"
+    assert main(["decode", str(wav), "--preset", "cassette-color", "-o", str(out),
+                 "--frames-dir", str(tmp_path / "f")]) == 0
+    pngs = sorted((tmp_path / "f").glob("*.png"))
+    assert len(pngs) == 3
+    img = cv2.imread(str(pngs[0]), cv2.IMREAD_UNCHANGED)
+    assert img.ndim == 3 and img.shape[2] == 3
+    assert np.abs(img[..., 0].astype(int) - img[..., 2].astype(int)).mean() > 10  # actually coloured
+    assert out.exists() and out.stat().st_size > 0
+    # --color on top of a mono preset works too
+    assert main(["encode", "synthetic", "-o", str(wav), "--preset", "cassette-lofi", "--color", "yuv",
+                 "--max-frames", "2"]) == 0
+    assert main(["decode", str(wav), "--preset", "cassette-lofi", "--color", "yuv",
+                 "--frames-dir", str(tmp_path / "g")]) == 0
+    assert len(list((tmp_path / "g").glob("*.png"))) == 2

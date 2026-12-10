@@ -4,6 +4,7 @@
 //! simulator and synthetic test clip), compiled to WebAssembly for the browser app.
 //! Golden tests (`tests/golden.rs`) check it against the Python implementation.
 
+pub mod color;
 pub mod config;
 pub mod decode;
 pub mod encode;
@@ -13,8 +14,8 @@ pub mod tapesim;
 #[cfg(target_arch = "wasm32")]
 mod bindings;
 
-pub use config::{get_preset, presets, SignalConfig};
+pub use config::{get_preset, presets, ColorMode, SignalConfig};
 pub use decode::{decode, decode_f32, DecodeOptions, DecodeResult, DecodeStats};
 pub use encode::{encode_frames, frame_frequencies, StreamEncoder};
-pub use synthetic::{synthetic_clip, synthetic_frame};
+pub use synthetic::{synthetic_clip, synthetic_clip_rgb, synthetic_frame, synthetic_frame_rgb};
 pub use tapesim::{degrade, tape_presets, TapeParams};

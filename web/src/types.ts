@@ -13,7 +13,11 @@ export interface SignalConfig {
   t_vsync: number;
   amplitude: number;
   leader: number;
+  /** "mono" (luma) or "yuv" (colour: luma + half-width chroma per line); missing = mono */
+  color?: ColorMode;
 }
+
+export type ColorMode = "mono" | "yuv";
 
 /** Config plus derived timing, as returned by config_info(). */
 export interface ConfigInfo {
@@ -64,11 +68,13 @@ export interface DecodeStats {
   flywheel_frames: number;
   pitch: number;
   line_period_ratio: number;
+  channels: number;
 }
 
 export interface Decoded {
-  /** n * height * width luma values in [0, 1] */
+  /** n * height * width * channels values in [0, 1] (channels 3 = interleaved RGB) */
   frames: Float32Array;
+  channels: number;
   /** sample index where each frame began */
   starts: Float64Array;
   width: number;

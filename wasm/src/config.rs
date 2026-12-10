@@ -6,8 +6,22 @@
 //! | VSYNC (t_vsync @ f_vsync) | line 0 | line 1 | ... | line H-1 |
 //! line = | HSYNC (t_hsync @ f_hsync) | porch (t_porch @ f_black) | pixels (width / pixel_rate) |
 //! ```
+//!
+//! In colour (`color: "yuv"`) each line also carries half-width chroma after the luma:
+//! `| HSYNC | porch | Y (width px) | U (chroma_width px) | V (chroma_width px) |`.
 
 use serde::{Deserialize, Serialize};
+
+/// Picture mode. Serialised as `"mono"` / `"yuv"`, like Python's `color` string.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ColorMode {
+    /// luma only
+    #[default]
+    Mono,
+    /// luma + half-width U and V per line
+    Yuv,
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -27,6 +41,7 @@ pub struct SignalConfig {
     pub amplitude: f64,
     /// seconds of black-level tone before the first / after the last frame
     pub leader: f64,
+    pub color: ColorMode,
 }
 
 impl Default for SignalConfig {
@@ -45,6 +60,7 @@ impl Default for SignalConfig {
             t_vsync: 0.030,
             amplitude: 0.7,
             leader: 0.15,
+            color: ColorMode::Mono,
         }
     }
 }
@@ -54,8 +70,23 @@ impl SignalConfig {
         self.width as f64 / self.pixel_rate
     }
 
+    /// Values per pixel in frames given to / returned by the core (1 = luma, 3 = RGB).
+    pub fn channels(&self) -> usize {
+        if self.color == ColorMode::Yuv { 3 } else { 1 }
+    }
+
+    /// Pixels per chroma (U or V) segment in yuv mode.
+    pub fn chroma_width(&self) -> usize {
+        (self.width / 2).max(1)
+    }
+
+    /// Duration of one chroma segment (0 in mono mode).
+    pub fn t_chroma(&self) -> f64 {
+        if self.color == ColorMode::Yuv { self.chroma_width() as f64 / self.pixel_rate } else { 0.0 }
+    }
+
     pub fn t_line(&self) -> f64 {
-        self.t_hsync + self.t_porch + self.t_pixels()
+        self.t_hsync + self.t_porch + self.t_pixels() + 2.0 * self.t_chroma()
     }
 
     pub fn t_frame(&self) -> f64 {
@@ -117,9 +148,10 @@ impl SignalConfig {
     }
 
     pub fn describe(&self) -> String {
+        let colour = if self.color == ColorMode::Yuv { " | colour (yuv)" } else { "" };
         format!(
             "{}x{} @ {} Hz | vsync {:.0} Hz, hsync {:.0} Hz, black..white {:.0}..{:.0} Hz | \
-             {:.0} px/s, line {:.2} ms, frame {:.3} s ({:.2} fps)",
+             {:.0} px/s, line {:.2} ms, frame {:.3} s ({:.2} fps){}",
             self.width,
             self.height,
             self.sample_rate,
@@ -130,7 +162,8 @@ impl SignalConfig {
             self.pixel_rate,
             self.t_line() * 1000.0,
             self.t_frame(),
-            self.realtime_fps()
+            self.realtime_fps(),
+            colour
         )
     }
 
@@ -175,6 +208,10 @@ pub fn presets() -> Vec<(&'static str, SignalConfig)> {
         ("clean-fast", clean(64, 48, 0.0012, 0.0004, 0.012)),
         // Bigger clean-path picture; slower (~1.0 s per frame).
         ("clean-hires", clean(160, 120, 0.0012, 0.0004, 0.012)),
+        // Colour for cassette: luma + half-width chroma per line, ~1.0 s per frame.
+        ("cassette-color", SignalConfig { width: 48, height: 36, color: ColorMode::Yuv, ..SignalConfig::default() }),
+        // Colour for a clean digital path: ~1.4 fps.
+        ("clean-color", SignalConfig { color: ColorMode::Yuv, ..clean(96, 72, 0.0015, 0.0005, 0.015) }),
     ]
 }
 

@@ -1,13 +1,14 @@
 import numpy as np
 import pytest
 
-from video_melt.core import PRESETS, decode, encode_frames, frame_frequencies, get_preset
+from video_melt.core import PRESETS, SignalConfig, decode, encode_frames, frame_frequencies, get_preset
+from video_melt.core.color import rgb_to_yuv, yuv_to_rgb
 from video_melt.synthetic import synthetic_clip
 from video_melt.tapesim import TapeParams, degrade, dropout_envelope
 
 
 def _clip(cfg, n=6):
-    return synthetic_clip(n, cfg.width, cfg.height, fps=cfg.realtime_fps)
+    return synthetic_clip(n, cfg.width, cfg.height, fps=cfg.realtime_fps, color=cfg.color == "yuv")
 
 
 def _psnr(a, b):
@@ -25,7 +26,7 @@ def test_clean_roundtrip(preset):
     res = decode(audio, cfg)
     assert len(res.frames) == len(frames)
     for src, out in zip(frames, res.frames):
-        assert out.shape == (cfg.height, cfg.width)
+        assert out.shape == src.shape
         assert _psnr(src, out) > 22, preset
         assert np.corrcoef(src.ravel(), out.ravel())[0, 1] > 0.95
 
@@ -112,3 +113,76 @@ def test_no_hold_blanks_missing_lines():
     blank = decode(audio, cfg, hold=False).frames[-1]
     assert held[-3:].mean() > 0.6
     assert blank[-3:].mean() < 0.1
+
+
+# --------------------------------------------------------------------------- colour (yuv)
+
+def test_color_config():
+    assert SignalConfig().color == "mono"
+    cfg = get_preset("cassette-color")
+    assert cfg.channels == 3 and cfg.chroma_width == cfg.width // 2
+    mono = get_preset("cassette-color", color="mono")
+    assert np.isclose(cfg.t_line - mono.t_line, 2 * cfg.chroma_width / cfg.pixel_rate)
+    with pytest.raises(ValueError):
+        get_preset("cassette", color="rgb")
+
+
+def test_yuv_conversion_roundtrip():
+    rgb = np.random.default_rng(0).random((50, 3))
+    assert np.allclose(yuv_to_rgb(*rgb_to_yuv(rgb)), rgb, atol=1e-4)
+    y, u, v = rgb_to_yuv(np.array([0.5, 0.5, 0.5]))
+    assert np.isclose(u, 0.5) and np.isclose(v, 0.5)
+
+
+def test_color_frame_layout():
+    cfg = get_preset("cassette-color")
+    f = frame_frequencies(np.zeros((cfg.height, cfg.width, 3)), cfg)
+    assert abs(len(f) / cfg.sample_rate - cfg.t_frame) < 1e-3
+    assert f.min() == cfg.f_vsync
+    # black has neutral chroma: mid-band, never below black (no false syncs)
+    assert f.max() <= cfg.f_black + 0.5 * (cfg.f_white - cfg.f_black) + 1e-6
+    with pytest.raises(ValueError):
+        frame_frequencies(np.zeros((cfg.height, cfg.width)), cfg)
+
+
+@pytest.mark.parametrize("preset", ["cassette-color", "clean-color"])
+def test_color_patches_keep_their_hue(preset):
+    cfg = get_preset(preset)
+    frames = []
+    for c in range(3):
+        f = np.full((cfg.height, cfg.width, 3), 0.1)
+        f[..., c] = 0.9
+        frames.append(f)
+    res = decode(encode_frames(frames, cfg), cfg)
+    assert len(res.frames) == 3
+    for c, out in enumerate(res.frames):
+        mean = out[2:-2, 2:-2].reshape(-1, 3).mean(axis=0)
+        assert np.argmax(mean) == c, mean
+        assert mean[c] - np.delete(mean, c).max() > 0.5, mean
+
+
+def test_color_tape_sim_still_decodes():
+    cfg = get_preset("cassette-color")
+    frames = _clip(cfg, 6)
+    y = degrade(encode_frames(frames, cfg), cfg.sample_rate,
+                TapeParams(speed=0.99, wow_depth=0.008, hiss_db=-30, dropouts_per_min=20))
+    res = decode(y, cfg)
+    assert 5 <= len(res.frames) <= 7, res.stats
+    for f in res.frames:
+        assert f.shape == (cfg.height, cfg.width, 3)
+        assert np.isfinite(f).all() and f.min() >= 0 and f.max() <= 1
+
+
+def test_color_pitch_shift_without_speed_comp_shifts_hue():
+    """Speeding the tape up without speed comp raises U and V together: a hue cast, not loss of lock."""
+    cfg = get_preset("cassette-color")
+    frames = [np.full((cfg.height, cfg.width, 3), 0.5)] * 4
+    audio = encode_frames(frames, cfg).astype(np.float64)
+    speed = 1.04
+    y = np.interp(np.arange(0, len(audio) - 1, speed), np.arange(len(audio)), audio)
+    res = decode(y, cfg, speed_comp=False)
+    assert len(res.frames) == 4, res.stats
+    _, u, v = rgb_to_yuv(res.frames[-1][2:-2, 2:-2].reshape(-1, 3).mean(axis=0))
+    assert u > 0.53 and v > 0.53
+    fixed = decode(y, cfg, speed_comp=True).frames[-1][2:-2, 2:-2].reshape(-1, 3).mean(axis=0)
+    assert np.abs(fixed - 0.5).max() < 0.05, fixed
