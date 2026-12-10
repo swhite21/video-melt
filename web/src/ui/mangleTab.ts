@@ -16,6 +16,7 @@ interface SliderDef {
   off?: number;
 }
 
+const STEREO_GROUP = "Stereo";
 const pct = (v: number) => `${(v * 100).toFixed(2)} %`;
 const SLIDERS: [string, SliderDef[]][] = [
   [
@@ -47,6 +48,13 @@ const SLIDERS: [string, SliderDef[]][] = [
       { key: "highpass_hz", label: "High-pass", min: 0, max: 1000, step: 10, off: 0, fmt: (v) => (v <= 0 ? "off" : `${v} Hz`) },
     ],
   ],
+  [
+    STEREO_GROUP,
+    [
+      // L/R timing skew: line jitter with the "lines" split, colour fringing with "chroma"
+      { key: "azimuth_ms", label: "Head azimuth (R delay)", min: 0, max: 2, step: 0.01, fmt: (v) => (v === 0 ? "off" : `${v.toFixed(2)} ms`) },
+    ],
+  ],
 ];
 
 export function mangleTab(state: AppState): HTMLElement {
@@ -57,7 +65,18 @@ export function mangleTab(state: AppState): HTMLElement {
     input = c;
     clear(inputPreview);
     if (c) inputPreview.append(h("span", { class: "muted small" }, "Original"), clipAudio(c));
+    renderStereo();
   });
+
+  /** Mangle in stereo: a 2-channel clip whose format (stored, else the panel's) is stereo. */
+  const isStereo = () => {
+    const mode = input?.format ? (input.format.stereo ?? "off") : state.stereo;
+    return mode !== "off" && (!input || input.channels.length >= 2);
+  };
+  const renderStereo = () => {
+    stereoGroup.hidden = !isStereo();
+  };
+  state.addEventListener("format", () => renderStereo());
 
   const controls: Record<string, ReturnType<typeof slider>> = {};
   const valueOf = (d: SliderDef): number => {
@@ -94,6 +113,8 @@ export function mangleTab(state: AppState): HTMLElement {
       }),
     ),
   );
+  const stereoGroup = groups[SLIDERS.findIndex(([title]) => title === STEREO_GROUP)];
+  renderStereo();
   const seedInput = numberInput(params.seed, { min: 0, step: 1, "aria-label": "Seed" });
   seedInput.addEventListener("change", () => (params.seed = Math.max(0, Math.floor(Number(seedInput.value) || 0))));
   const dice = button("🎲 New seed", () => {
@@ -136,12 +157,13 @@ export function mangleTab(state: AppState): HTMLElement {
     status.textContent = "Mangling…";
     try {
       const t0 = performance.now();
-      const mono = pickChannel(input.channels, "mix");
-      const y = await state.core.degrade(mono, input.sampleRate, params);
+      // stereo formats keep both channels on one simulated tape; otherwise mix to mono
+      const audio = isStereo() ? input.channels.slice(0, 2) : [pickChannel(input.channels, "mix")];
+      const y = await state.core.degrade(audio, input.sampleRate, params);
       const preset = presetBtns.querySelector<HTMLButtonElement>("[aria-checked=true]")?.dataset.v ?? "custom";
       const clip = state.addClip({
         name: `${input.name}_tape-${preset}-${params.seed}`,
-        channels: [y],
+        channels: y,
         sampleRate: input.sampleRate,
         format: input.format,
         origin: "mangled",

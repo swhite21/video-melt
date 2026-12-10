@@ -15,7 +15,8 @@ a sync tone, so the decoder can find its place again after tape speed drift,
 wow and flutter, or dropouts. Timing errors show up as warped images instead
 of a total loss of picture.
 
-> Status: grayscale or colour (YUV, still one mono audio channel). There are two front ends over one signal format:
+> Status: grayscale or colour (YUV), on one mono audio channel or, optionally, on two stereo
+> channels for faster frames or more colour. There are two front ends over one signal format:
 > a **web app** (Rust compiled to WebAssembly, WebGL display) and the original
 > **Python CLI**. The Python code is the reference implementation. The Rust
 > port is tested against it.
@@ -37,9 +38,9 @@ your browser. Nothing is uploaded.
    Use it to loop the signal through pedals or a tape deck. With *Internal
    loopback* on you can try it without any hardware.
 
-The **Signal format** panel on the left (preset, Mono/Colour switch, plus
-advanced overrides) is the same as the CLI's `--preset`/`--color`/`--width`/...
-options, and it shows the equivalent CLI flags. WAVs made in the web app also store the format, so
+The **Signal format** panel on the left (preset, Mono/Colour switch, Mono/Stereo
+audio switch, plus advanced overrides) is the same as the CLI's
+`--preset`/`--color`/`--stereo`/`--width`/... options, and it shows the equivalent CLI flags. WAVs made in the web app also store the format, so
 loading one in Decode sets the format automatically. WAVs from the CLI and
 the web app work in either tool.
 
@@ -80,6 +81,11 @@ video-melt encode synthetic -o test.wav --duration 10
 video-melt encode input.mp4 -o colour.wav --preset cassette-color
 video-melt decode colour.wav -o colour.mp4 --preset cassette-color
 
+# stereo: twice the frame rate (alternate lines on L/R), or colour at grey speed (luma L, chroma R)
+video-melt encode input.mp4 -o fast.wav --preset cassette-stereo
+video-melt encode input.mp4 -o colour2.wav --preset cassette-color-stereo
+video-melt encode input.mp4 -o x.wav --preset clean-color --stereo lines   # on top of any preset
+
 # ...mangle melt.wav in a DAW / on tape / with the simulator...
 python examples/tape_sim.py melt.wav melt_worn.wav --preset trashed
 
@@ -88,7 +94,7 @@ video-melt decode melt_worn.wav -o melt_worn.mp4 --frames-dir frames/ --with-aud
 ```
 
 **Encode and decode need the same signal format.** Use the same `--preset`
-and the same overrides (`--color`, `--width`, `--height`, `--pixel-rate`,
+and the same overrides (`--color`, `--stereo`, `--width`, `--height`, `--pixel-rate`,
 `--f-black`, `--f-white`, `--f-hsync`, `--f-vsync`) on both sides. Sample rate is taken from
 the file on decode, so a 44.1 kHz recording of a 48 kHz encode is fine.
 
@@ -102,8 +108,10 @@ Useful options:
 | `decode --no-speed-comp` | Don't correct brightness for pitch or speed shift. Pitch-shifting then becomes a brightness and contrast effect. |
 | `decode --smooth 2.5` | More frequency smoothing: softer, less snow. |
 | `decode --scale 8 --smooth-upscale` | Output upscaling: nearest-neighbour by default, bilinear with this flag. |
-| `decode --channel left` | Pick one channel of a stereo recording (default: mix). |
+| `decode --channel left` | Pick one channel of a stereo recording of a mono format (default: mix). Ignored for stereo formats, which always read left + right. |
 | `--color yuv` | Colour on top of any preset (encode and decode). Each line gets about twice as long. |
+| `--stereo lines` | Two-channel audio, left and right carry alternate lines: about twice the frame rate. Works in grey and colour. |
+| `--stereo chroma` | Two-channel audio, left carries luma and right carries colour: colour at the speed of grey. Needs `--color yuv`. |
 
 ### Live (experimental, untested)
 
@@ -113,7 +121,7 @@ video-melt live tx --source 0 --device 3    # webcam -> audio out (line out of y
 video-melt live rx --device 3               # audio in -> decoded preview window (press q to quit)
 ```
 
-Run `tx` and `rx` in two terminals to loop the signal through a pedal chain,
+Stereo formats use two output and two input channels. Run `tx` and `rx` in two terminals to loop the signal through a pedal chain,
 a mixer, or a tape deck in monitor mode. The receiver re-decodes a rolling
 window of about 2.5 frames, so expect roughly one frame of latency. These
 modes need `sounddevice` and a desktop session (OpenCV windows). CI never runs them.
@@ -139,6 +147,13 @@ modes need `sounddevice` and a desktop session (OpenCV windows). CI never runs t
   - Gating: torn lines.
   - In colour, timing errors also shift the chroma against the luma (colour
     fringing), and pitch shift with `--no-speed-comp` becomes a hue cast.
+- **Stereo formats** need a true stereo path: don't swap, pan, mix or widen the
+  channels, and avoid joint-stereo MP3 (it trades data between L and R). On
+  tape, head azimuth error delays one channel against the other: with
+  `lines` that jitters every other line, with `chroma` it fringes the colour.
+  `python examples/tape_sim.py in.wav out.wav --azimuth 0.3` simulates it. A
+  dead channel turns the odd lines (`lines`) or the colour (`chroma`) to snow
+  while the rest of the picture survives.
 - **Digital path:** the `clean*` presets use 2–9 kHz, so they need a clean,
   full-band path. Through a cassette they will mostly turn to noise, which can
   also be the point.
@@ -192,6 +207,27 @@ decoder reads it like luma and interpolates it back to full width. A line takes
 colour presets use smaller pictures. Mono WAVs and configs without `color`
 are unchanged.
 
+### Stereo (`stereo: lines | chroma`)
+
+Two audio channels with **identical sync tones at the same moments** (shared
+timing); only the picture data after the porch differs. The time between two
+HSYNCs is a *slot*:
+
+```
+lines:   slot k   L: | HSYNC | porch | line 2k   (Y, or Y U V in colour) |
+                  R: | HSYNC | porch | line 2k+1 (Y, or Y U V in colour) |     ceil(H/2) slots per frame
+chroma:  slot y   L: | HSYNC | porch | Y (W px)                           |
+                  R: | HSYNC | porch | U (W/2 px) | V (W/2 px)           |     H slots per frame
+```
+
+A lane that is shorter than the slot is padded with the black tone. So is
+line 2k+1 past the bottom when the height is odd. `chroma` needs `color: yuv`.
+The decoder demodulates each channel and finds syncs in their envelope-weighted
+mean frequency, so a dropout on one channel doesn't fake a sync. It then reads
+each channel's pixels at the shared timing. A stereo format needs 2-channel
+audio. The default `stereo: off` (and any config without the key) is the mono
+format above, unchanged.
+
 ### Presets
 
 | preset | size | sample rate | sync / black..white | pixel rate | line | audio per frame | fps |
@@ -203,6 +239,12 @@ are unchanged.
 | `clean-hires` | 160×120 | 48 kHz | 1000 / 1500, 2000..9000 Hz | 24000 px/s | 8.3 ms | 1.0 s | 1.0 |
 | `cassette-color` | 48×36 colour | 44.1 kHz | 800 / 1200, 1600..4000 Hz | 4000 px/s | 28 ms | 1.04 s | 0.96 |
 | `clean-color` | 96×72 colour | 48 kHz | 1000 / 1500, 2000..9000 Hz | 24000 px/s | 10 ms | 0.74 s | 1.4 |
+| `cassette-stereo` | 64×48, stereo lines | 44.1 kHz | 800 / 1200, 1600..4000 Hz | 4000 px/s | 20 ms | 0.51 s | 2.0 |
+| `cassette-color-stereo` | 64×48 colour, stereo luma/chroma | 44.1 kHz | 800 / 1200, 1600..4000 Hz | 4000 px/s | 20 ms | 0.99 s | 1.0 |
+| `clean-stereo` | 96×72, stereo lines | 48 kHz | 1000 / 1500, 2000..9000 Hz | 24000 px/s | 6 ms | 0.23 s | 4.3 |
+| `clean-color-stereo` | 96×72 colour, stereo luma/chroma | 48 kHz | 1000 / 1500, 2000..9000 Hz | 24000 px/s | 6 ms | 0.45 s | 2.2 |
+
+In stereo presets, "line" is one slot (two picture lines in `lines` mode).
 
 ### Bandwidth vs resolution
 
@@ -213,6 +255,9 @@ dependable. You get about one pixel per carrier cycle or so. Rough budget:
 ```
 seconds per frame ≈ t_vsync + H * (t_hsync + t_porch + W / pixel_rate)
 ```
+
+A stereo `lines` format halves the `H` in that formula. A stereo `chroma` format
+sends colour in the time of the grey line.
 
 - Doubling width **or** height roughly doubles the time per frame. Doubling
   both quadruples it.
@@ -272,8 +317,9 @@ web/                    browser app: Vite + TypeScript, WebGL display, AudioWork
 
 ## Ideas / next steps
 
-- ~~Colour~~ Done: YUV line-sequential (`--color yuv`). Still open: luma and chroma on separate stereo channels.
-- Stereo: put a pilot or sync tone on one channel for more robust sync.
+- ~~Colour~~ Done: YUV line-sequential (`--color yuv`).
+- ~~Stereo~~ Done: `--stereo lines` (2× frame rate) and `--stereo chroma` (luma and chroma on separate channels).
+  Still open: a pilot or sync tone on one channel instead of shared sync.
 - Interlacing, or sending only changed lines (conditional replenishment), for more fps.
 - A digital-modem mode carrying real compressed video, for codec-style datamosh.
 - ~~A browser port: AudioWorklet encoder/decoder plus a WebGL display.~~ Done: see the web app.

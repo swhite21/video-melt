@@ -6,6 +6,7 @@ hardware.
     python examples/tape_sim.py in.wav out.wav                 # default "worn tape"
     python examples/tape_sim.py in.wav out.wav --preset trashed
     python examples/tape_sim.py in.wav out.wav --wow 0.01 --hiss -20 --dropouts 30
+    python examples/tape_sim.py stereo.wav out.wav --azimuth 0.3  # stereo formats: skew L/R
 """
 
 from __future__ import annotations
@@ -47,18 +48,23 @@ def main() -> int:
     p.add_argument("--lowpass", type=float, help="lowpass cutoff Hz (0 disables)")
     p.add_argument("--saturation", type=float, help="tanh drive (0 disables)")
     p.add_argument("--seed", type=int, help="random seed (omit for the preset's fixed seed)")
+    p.add_argument("--azimuth", type=float, help="stereo only: delay the right channel by this many ms")
+    p.add_argument("--mono", action="store_true", help="mix a stereo input down to mono first")
     a = p.parse_args()
 
     params = PRESETS[a.preset]
     overrides = dict(speed=a.speed, wow_depth=a.wow, wow_rate=a.wow_rate, flutter_depth=a.flutter,
                      flutter_rate=a.flutter_rate, hiss_db=a.hiss, dropouts_per_min=a.dropouts,
-                     lowpass_hz=a.lowpass, saturation=a.saturation, seed=a.seed)
+                     lowpass_hz=a.lowpass, saturation=a.saturation, seed=a.seed,
+                     azimuth_ms=a.azimuth)
     params = replace(params, **{k: v for k, v in overrides.items() if v is not None})
     if params.lowpass_hz == 0:
         params = replace(params, lowpass_hz=None)
 
     data, sr = sf.read(a.input, dtype="float32", always_2d=True)
-    out = degrade(data.mean(axis=1), sr, params)
+    # a stereo input (e.g. a stereo signal format) stays stereo, with one shared tape transport
+    x = data[:, :2] if data.shape[1] >= 2 and not a.mono else data.mean(axis=1)
+    out = degrade(x, sr, params)
     sf.write(a.output, out, sr, subtype="PCM_16")
     print(f"{a.input} -> {a.output}  ({len(data) / sr:.1f}s -> {len(out) / sr:.1f}s, preset={a.preset})")
     return 0

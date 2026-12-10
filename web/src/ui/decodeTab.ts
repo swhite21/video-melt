@@ -3,7 +3,7 @@ import { pickChannel, type ChannelChoice } from "../audio/wav";
 import { pngZip, recordVideo, recorderMime } from "../export";
 import { DEFAULT_DISPLAY, FrameRenderer, type DisplayOptions, type Tint } from "../gl/renderer";
 import type { AppState } from "../state";
-import type { Clip, DecodeOptions, Decoded } from "../types";
+import { audioChannels, type Clip, type DecodeOptions, type Decoded } from "../types";
 import { clipPicker, slug } from "./clips";
 import { button, checkbox, clear, download, errorText, field, fmtTime, h, select, slider, toast } from "./dom";
 
@@ -52,7 +52,8 @@ export function decodeTab(state: AppState): HTMLElement {
 
   function renderInfo() {
     clear(clipInfo);
-    chanField.hidden = !clip || clip.channels.length < 2;
+    // a stereo format always reads both channels; the picker is for mono formats
+    chanField.hidden = !clip || clip.channels.length < 2 || state.stereo !== "off";
     if (!clip) return;
     const fmt = clip.format ? "format stored in file ✓" : "no stored format: using the panel's";
     clipInfo.append(
@@ -94,6 +95,7 @@ export function decodeTab(state: AppState): HTMLElement {
     timer = setTimeout(run, 200);
   }
   state.addEventListener("format", () => {
+    renderInfo();
     if (state.tab === "decode") autoDecode();
   });
 
@@ -105,8 +107,16 @@ export function decodeTab(state: AppState): HTMLElement {
     status.textContent = "Decoding…";
     decodeBtn.disabled = true;
     try {
-      const mono = pickChannel(c.channels, channel);
-      const r = await state.core.decode(mono, cfg, opts);
+      let audio: Float32Array[];
+      if (audioChannels(cfg) === 2) {
+        if (c.channels.length < 2) {
+          throw new Error("This is a stereo format, but the audio has one channel. Pick a mono format, or load a stereo recording.");
+        }
+        audio = c.channels.slice(0, 2);
+      } else {
+        audio = [pickChannel(c.channels, channel)];
+      }
+      const r = await state.core.decode(audio, cfg, opts);
       if (seq !== decodeSeq) return;
       decoded = { frames: r.frames, starts: r.starts, width: cfg.width, height: cfg.height, channels: r.channels, sampleRate: c.sampleRate, stats: r.stats };
       shownFrame = -1;

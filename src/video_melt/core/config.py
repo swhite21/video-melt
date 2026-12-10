@@ -20,6 +20,18 @@ carries reduced-width chroma after the luma::
 
 Y, U and V are full-range BT.601 in [0, 1] (neutral chroma = 0.5) and use the same
 black..white frequency mapping as luma, so chroma never reaches the sync band.
+
+Stereo (``stereo="lines"`` or ``"chroma"``) uses two audio channels. Both carry the
+same VSYNC / HSYNC / porch tones at the same moments (shared timing); only the
+payload after the porch differs. The time between two HSYNCs is a *slot*::
+
+    lines:   slot k  L = | HSYNC | porch | line 2k   payload   |
+                     R = | HSYNC | porch | line 2k+1 payload   |    (ceil(H/2) slots)
+    chroma:  slot y  L = | HSYNC | porch | Y (width px)        |
+                     R = | HSYNC | porch | U (chroma_width) | V (chroma_width) |
+
+A line payload is Y, or Y U V in colour. A lane shorter than the slot is padded
+with the black tone (also used for the missing line 2k+1 when the height is odd).
 """
 
 from __future__ import annotations
@@ -43,6 +55,7 @@ class SignalConfig:
     amplitude: float = 0.7
     leader: float = 0.15  # seconds of black-level tone before the first / after the last frame
     color: str = "mono"  # "mono" (luma only) or "yuv" (luma + half-width U, V per line)
+    stereo: str = "off"  # "off" (one channel), "lines" (L/R alternate lines) or "chroma" (L = Y, R = U+V)
 
     # ---- derived timing -------------------------------------------------
     @property
@@ -65,12 +78,33 @@ class SignalConfig:
         return self.chroma_width / self.pixel_rate if self.color == "yuv" else 0.0
 
     @property
+    def audio_channels(self) -> int:
+        """Audio channels of the signal (1 = mono, 2 = stereo)."""
+        return 1 if self.stereo == "off" else 2
+
+    @property
+    def slots(self) -> int:
+        """Sync slots (HSYNC periods) per frame."""
+        return (self.height + 1) // 2 if self.stereo == "lines" else self.height
+
+    @property
+    def t_payload(self) -> float:
+        """Duration of the longest lane's payload after the porch."""
+        if self.stereo == "chroma":
+            return max(self.t_pixels, 2 * self.t_chroma)
+        return self.t_pixels + 2 * self.t_chroma
+
+    @property
     def t_line(self) -> float:
+        """Duration of one slot: HSYNC to HSYNC (one line in mono)."""
+        if self.stereo == "chroma":
+            return self.t_hsync + self.t_porch + self.t_payload
+        # same summation order as before stereo existed, so mono timing is bit-identical
         return self.t_hsync + self.t_porch + self.t_pixels + 2 * self.t_chroma
 
     @property
     def t_frame(self) -> float:
-        return self.t_vsync + self.height * self.t_line
+        return self.t_vsync + self.slots * self.t_line
 
     @property
     def realtime_fps(self) -> float:
@@ -104,6 +138,10 @@ class SignalConfig:
             raise ValueError("t_vsync should be at least 3x t_hsync so it is distinguishable")
         if self.color not in COLOR_MODES:
             raise ValueError(f"color must be one of {COLOR_MODES}")
+        if self.stereo not in STEREO_MODES:
+            raise ValueError(f"stereo must be one of {STEREO_MODES}")
+        if self.stereo == "chroma" and self.color != "yuv":
+            raise ValueError("stereo 'chroma' needs color 'yuv'")
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -118,10 +156,15 @@ class SignalConfig:
             f"{self.pixel_rate:.0f} px/s, line {self.t_line * 1000:.2f} ms, "
             f"frame {self.t_frame:.3f} s ({self.realtime_fps:.2f} fps)"
             + (" | colour (yuv)" if self.color == "yuv" else "")
+            + {"off": "", "lines": " | stereo (lines)", "chroma": " | stereo (luma/chroma)"}.get(self.stereo, "")
         )
 
 
 COLOR_MODES = ("mono", "yuv")
+STEREO_MODES = ("off", "lines", "chroma")
+
+_CLEAN = dict(sample_rate=48000, f_vsync=1000.0, f_hsync=1500.0, f_black=2000.0, f_white=9000.0,
+              pixel_rate=24000.0, t_hsync=0.0015, t_porch=0.0005, t_vsync=0.015)
 
 PRESETS: dict[str, SignalConfig] = {
     # Survives a cassette deck: all energy roughly between 0.5 and 7 kHz.
@@ -187,6 +230,14 @@ PRESETS: dict[str, SignalConfig] = {
         t_vsync=0.015,
         color="yuv",
     ),
+    # Stereo, L/R carry alternate lines: cassette picture at ~2 fps.
+    "cassette-stereo": SignalConfig(stereo="lines"),
+    # Stereo, L = luma, R = chroma: full cassette-size colour at mono speed (~1.0 s per frame).
+    "cassette-color-stereo": SignalConfig(color="yuv", stereo="chroma"),
+    # Stereo lines on a clean path: ~4.3 fps.
+    "clean-stereo": SignalConfig(width=96, height=72, stereo="lines", **_CLEAN),
+    # Stereo luma/chroma on a clean path: ~2.2 fps colour.
+    "clean-color-stereo": SignalConfig(width=96, height=72, color="yuv", stereo="chroma", **_CLEAN),
 }
 
 

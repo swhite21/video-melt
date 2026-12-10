@@ -6,7 +6,7 @@ import { CoreClient } from "../core/client";
 import { FrameRenderer } from "../gl/renderer";
 import { FrameGrabber, listDevices, openWebcam, stopStream } from "../media/capture";
 import type { AppState } from "../state";
-import type { DecodeOptions, DecodeStats, SignalConfig } from "../types";
+import { audioChannels, type DecodeOptions, type DecodeStats, type SignalConfig } from "../types";
 import { button, checkbox, clear, errorText, field, h, slider, toast } from "./dom";
 
 interface Tx {
@@ -24,6 +24,7 @@ interface Rx {
   stream: MediaStream | null;
   core: CoreClient;
   off: () => void;
+  stereo: boolean;
 }
 
 export function liveTab(state: AppState): HTMLElement {
@@ -121,9 +122,9 @@ export function liveTab(state: AppState): HTMLElement {
         try {
           const frame = grab.grab(cam.video);
           txRenderer.draw(frame, cfg.width, cfg.height);
-          const samples = await state.core.encodeFrame(key, frame);
+          const channels = await state.core.encodeFrame(key, frame);
           if (tx !== t) return;
-          node.port.postMessage({ samples }, [samples.buffer]);
+          node.port.postMessage({ channels }, channels.map((c) => c.buffer));
           t.frames++;
           txStatus.textContent = `Sending frame ${t.frames} · ${info.config.realtime_fps.toFixed(2)} fps · ${e.data.underruns} underruns`;
         } finally {
@@ -131,7 +132,7 @@ export function liveTab(state: AppState): HTMLElement {
         }
       };
       const leader = await state.core.encoderLeader(key);
-      node.port.postMessage({ samples: leader }, [leader.buffer]);
+      node.port.postMessage({ channels: leader }, leader.map((c) => c.buffer));
       await c.resume();
       txBtn.textContent = "Stop transmitting";
       txStatus.textContent = "Transmitting…";
@@ -192,6 +193,10 @@ export function liveTab(state: AppState): HTMLElement {
       ),
     ),
   );
+  const chanField = h("div", { class: "field" }, h("span", { class: "field-label" }, "Channel"), chanBox);
+  // stereo formats always read left + right
+  const renderChan = () => (chanField.hidden = state.stereo !== "off");
+  renderChan();
   const rxCanvas = h("canvas", { class: "screen", width: 512, height: 384, "aria-label": "Received picture" });
   const rxRenderer = new FrameRenderer(rxCanvas);
   rxRenderer.setOptions({ persistence: 0 });
@@ -267,6 +272,11 @@ export function liveTab(state: AppState): HTMLElement {
       src.connect(rx.node);
       rx.source = src;
       rx.stream = stream;
+      const inChannels = stream.getAudioTracks()[0]?.getSettings().channelCount;
+      if (rx.stereo && inChannels !== undefined && inChannels < 2) {
+        rxStatus.textContent = "This input is mono, but the format is stereo: pick a 2-channel input (or a mono format).";
+        return;
+      }
     }
     rxStatus.textContent = "Listening for sync…";
   }
@@ -276,10 +286,13 @@ export function liveTab(state: AppState): HTMLElement {
     try {
       const c = await ensureCtx();
       const cfg = { ...ctxCfg!, sample_rate: c.sampleRate };
+      const stereo = audioChannels(cfg) === 2;
       const node = new AudioWorkletNode(c, "vm-capture", {
         numberOfInputs: 1,
         numberOfOutputs: 1,
-        processorOptions: { channel, chunk: 2048 },
+        // stereo: always two input channels (a mono source is up-mixed to both)
+        ...(stereo ? { channelCount: 2, channelCountMode: "explicit" as const, channelInterpretation: "speakers" as const } : {}),
+        processorOptions: { channel, chunk: 2048, stereo },
       });
       // keep the node pulled by the graph without making it audible
       const sink = c.createGain();
@@ -303,7 +316,7 @@ export function liveTab(state: AppState): HTMLElement {
         ])
           rxStats.append(h("dt", null, k), h("dd", null, v));
       });
-      rx = { node, sink, source: null, stream: null, core, off };
+      rx = { node, sink, source: null, stream: null, core, off, stereo };
       await connectRxSource();
       await c.resume();
       rxBtn.textContent = "Stop receiving";
@@ -340,6 +353,7 @@ export function liveTab(state: AppState): HTMLElement {
 
   // format changes need a new AudioContext / encoder: stop everything
   state.addEventListener("format", () => {
+    renderChan();
     if (tx || rx) {
       stopTx();
       stopRx();
@@ -383,6 +397,7 @@ export function liveTab(state: AppState): HTMLElement {
           h("li", null, "Loop the output through pedals, a mixer or a tape deck in monitor mode, back into the input."),
           h("li", null, "Peaks around −12 to −6 dBFS work best. Hard clipping reads as false sync and bright speckles."),
           h("li", null, "Expect about one frame of latency: the receiver re-decodes a rolling ~2.5-frame window."),
+          h("li", null, "Stereo formats need a stereo path all the way: keep left and right unswapped, and don't pan, mix or widen them."),
         ),
       ),
     ),
@@ -395,7 +410,7 @@ export function liveTab(state: AppState): HTMLElement {
         h("h2", null, "Receive"),
         loopBox,
         inField,
-        h("div", { class: "row" }, h("div", { class: "field" }, h("span", { class: "field-label" }, "Channel"), chanBox), holdBox),
+        h("div", { class: "row" }, chanField, holdBox),
         smooth,
         meter,
         h("div", { class: "screen-wrap" }, rxCanvas),

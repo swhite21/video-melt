@@ -15,9 +15,17 @@ export interface SignalConfig {
   leader: number;
   /** "mono" (luma) or "yuv" (colour: luma + half-width chroma per line); missing = mono */
   color?: ColorMode;
+  /** "off" (one audio channel), "lines" (L/R carry alternate lines) or "chroma" (L = luma, R = colour); missing = off */
+  stereo?: StereoMode;
 }
 
 export type ColorMode = "mono" | "yuv";
+export type StereoMode = "off" | "lines" | "chroma";
+
+/** Audio channels a config's signal has (1 = mono, 2 = stereo). */
+export function audioChannels(cfg: SignalConfig): number {
+  return (cfg.stereo ?? "off") === "off" ? 1 : 2;
+}
 
 /** Config plus derived timing, as returned by config_info(). */
 export interface ConfigInfo {
@@ -46,6 +54,8 @@ export interface TapeParams {
   highpass_hz: number | null;
   saturation: number;
   seed: number;
+  /** stereo only: delays the right channel by this many ms (tape head azimuth error) */
+  azimuth_ms: number;
 }
 
 export interface TapePreset {
@@ -69,6 +79,8 @@ export interface DecodeStats {
   pitch: number;
   line_period_ratio: number;
   channels: number;
+  /** audio channels of the signal format (1 mono, 2 stereo) */
+  audio_channels: number;
 }
 
 export interface Decoded {

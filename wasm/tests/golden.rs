@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
-use video_melt_core::decode::{decode, DecodeOptions};
+use video_melt_core::decode::{decode_channels, DecodeOptions};
 use video_melt_core::encode::{encode_frames, frame_frequencies};
 use video_melt_core::tapesim::{butter_sos, sosfilt, BType};
 use video_melt_core::SignalConfig;
@@ -36,6 +36,17 @@ fn cfg_of(v: &Value) -> SignalConfig {
     serde_json::from_value(v["config"].clone()).unwrap()
 }
 
+/// Per-channel tracks -> interleaved (n, channels), the layout of the fixtures.
+fn interleave<T: Copy>(chans: &[Vec<T>]) -> Vec<T> {
+    let n = chans[0].len();
+    (0..n).flat_map(|i| chans.iter().map(move |c| c[i])).collect()
+}
+
+/// Interleaved (n, channels) -> per-channel tracks.
+fn deinterleave<T: Copy>(x: &[T], channels: usize) -> Vec<Vec<T>> {
+    (0..channels).map(|c| x.iter().skip(c).step_by(channels).copied().collect()).collect()
+}
+
 fn psnr(a: &[f32], b: &[f32]) -> f64 {
     let mse = a.iter().zip(b).map(|(x, y)| ((x - y) as f64).powi(2)).sum::<f64>() / a.len() as f64;
     10.0 * (1.0 / mse.max(1e-12)).log10()
@@ -52,14 +63,15 @@ fn encode_matches_python() {
         let frames: Vec<Vec<f32>> = flat.chunks_exact(n).map(|c| c.to_vec()).collect();
         assert_eq!(frames.len() as u64, case["n_frames"].as_u64().unwrap());
 
-        let freqs = frame_frequencies(&frames[0], &cfg).unwrap();
+        assert_eq!(case["audio_channels"].as_u64().unwrap() as usize, cfg.audio_channels(), "{name}: channels");
+        let freqs = interleave(&frame_frequencies(&frames[0], &cfg).unwrap());
         let want_freqs = read_f64(&dir, case["freqs0"].as_str().unwrap());
         assert_eq!(freqs.len(), want_freqs.len(), "{name}: frame length");
         let fmax = freqs.iter().zip(&want_freqs).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
         // fixtures store the frames as f32 while Python encoded the f64 originals: ~1e-8 relative
         assert!(fmax < 1e-3, "{name}: frequency track differs by {fmax} Hz");
 
-        let audio = encode_frames(&frames, &cfg).unwrap();
+        let audio = interleave(&encode_frames(&frames, &cfg).unwrap());
         let want = read_f32(&dir, case["audio"].as_str().unwrap());
         assert_eq!(audio.len(), want.len(), "{name}: audio length");
         let amax = audio.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
@@ -81,7 +93,9 @@ fn decode_matches_python() {
             smooth: o["smooth"].as_f64().unwrap(),
         };
         let audio: Vec<f64> = read_f32(&dir, case["audio"].as_str().unwrap()).iter().map(|&v| v as f64).collect();
-        let res = decode(&audio, &cfg, opts).unwrap();
+        let chans = deinterleave(&audio, case["audio_channels"].as_u64().unwrap() as usize);
+        let refs: Vec<&[f64]> = chans.iter().map(|c| c.as_slice()).collect();
+        let res = decode_channels(&refs, &cfg, opts).unwrap();
         let st = &case["stats"];
         let want_frames = st["frames"].as_u64().unwrap() as usize;
         assert_eq!(res.frames.len(), want_frames, "{name}: frame count, rust stats {:?} python {st}", res.stats);

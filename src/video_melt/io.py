@@ -120,20 +120,29 @@ def write_wav(path: str | Path, samples: np.ndarray, sr: int, subtype: str = "PC
     sf.write(str(path), samples, sr, subtype=subtype)
 
 
-def read_wav(path: str | Path, channel: str = "mix") -> tuple[np.ndarray, int]:
-    """Read audio as mono float. channel: 'mix', 'left', 'right' or an index."""
+def read_audio(path: str | Path) -> tuple[np.ndarray, int]:
+    """Read audio as float32 (n, channels)."""
     import soundfile as sf
 
     data, sr = sf.read(str(path), dtype="float32", always_2d=True)
+    return data, sr
+
+
+def pick_channel(data: np.ndarray, channel: str = "mix") -> np.ndarray:
+    """(n, channels) -> mono. channel: 'mix', 'left', 'right' or an index."""
     if data.shape[1] == 1 or channel == "mix":
-        mono = data.mean(axis=1)
-    elif channel == "left":
-        mono = data[:, 0]
-    elif channel == "right":
-        mono = data[:, 1]
-    else:
-        mono = data[:, int(channel)]
-    return mono, sr
+        return data.mean(axis=1)
+    if channel == "left":
+        return data[:, 0]
+    if channel == "right":
+        return data[:, 1]
+    return data[:, int(channel)]
+
+
+def read_wav(path: str | Path, channel: str = "mix") -> tuple[np.ndarray, int]:
+    """Read audio as mono float. channel: 'mix', 'left', 'right' or an index."""
+    data, sr = read_audio(path)
+    return pick_channel(data, channel), sr
 
 
 def upscale(frame: np.ndarray, scale: int, smooth: bool = False) -> np.ndarray:

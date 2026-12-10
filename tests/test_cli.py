@@ -57,3 +57,22 @@ def test_cli_color(tmp_path):
     assert main(["decode", str(wav), "--preset", "cassette-lofi", "--color", "yuv",
                  "--frames-dir", str(tmp_path / "g")]) == 0
     assert len(list((tmp_path / "g").glob("*.png"))) == 2
+
+
+def test_cli_stereo(tmp_path):
+    wav = tmp_path / "s.wav"
+    assert main(["encode", "synthetic", "-o", str(wav), "--preset", "cassette-stereo", "--max-frames", "4"]) == 0
+    x, sr = sf.read(wav, always_2d=True)
+    assert x.shape[1] == 2
+    assert main(["decode", str(wav), "--preset", "cassette-stereo", "--frames-dir", str(tmp_path / "f")]) == 0
+    assert len(list((tmp_path / "f").glob("*.png"))) == 4
+    # a mono file can't be decoded with a stereo format
+    mono = tmp_path / "m.wav"
+    sf.write(mono, x.mean(axis=1), sr)
+    assert main(["decode", str(mono), "--preset", "cassette-stereo"]) == 1
+    # luma/chroma on top of a mono colour preset
+    assert main(["encode", "synthetic", "-o", str(wav), "--preset", "cassette-color", "--stereo", "chroma",
+                 "--max-frames", "2"]) == 0
+    assert main(["decode", str(wav), "--preset", "cassette-color", "--stereo", "chroma",
+                 "--frames-dir", str(tmp_path / "g")]) == 0
+    assert len(list((tmp_path / "g").glob("*.png"))) == 2
