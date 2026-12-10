@@ -15,7 +15,7 @@ a sync tone, so the decoder can find its place again after tape speed drift,
 wow and flutter, or dropouts. Timing errors show up as warped images instead
 of a total loss of picture.
 
-> Status: grayscale only. There are two front ends over one signal format:
+> Status: grayscale or colour (YUV, still one mono audio channel). There are two front ends over one signal format:
 > a **web app** (Rust compiled to WebAssembly, WebGL display) and the original
 > **Python CLI**. The Python code is the reference implementation. The Rust
 > port is tested against it.
@@ -37,9 +37,9 @@ your browser. Nothing is uploaded.
    Use it to loop the signal through pedals or a tape deck. With *Internal
    loopback* on you can try it without any hardware.
 
-The **Signal format** panel on the left (preset plus advanced overrides) is
-the same as the CLI's `--preset`/`--width`/... options, and it shows the
-equivalent CLI flags. WAVs made in the web app also store the format, so
+The **Signal format** panel on the left (preset, Mono/Colour switch, plus
+advanced overrides) is the same as the CLI's `--preset`/`--color`/`--width`/...
+options, and it shows the equivalent CLI flags. WAVs made in the web app also store the format, so
 loading one in Decode sets the format automatically. WAVs from the CLI and
 the web app work in either tool.
 
@@ -76,6 +76,10 @@ video-melt encode 0 -o cam.wav --duration 20
 # no footage handy? built-in synthetic test clip
 video-melt encode synthetic -o test.wav --duration 10
 
+# colour: a colour preset, or --color yuv on top of any preset
+video-melt encode input.mp4 -o colour.wav --preset cassette-color
+video-melt decode colour.wav -o colour.mp4 --preset cassette-color
+
 # ...mangle melt.wav in a DAW / on tape / with the simulator...
 python examples/tape_sim.py melt.wav melt_worn.wav --preset trashed
 
@@ -84,8 +88,8 @@ video-melt decode melt_worn.wav -o melt_worn.mp4 --frames-dir frames/ --with-aud
 ```
 
 **Encode and decode need the same signal format.** Use the same `--preset`
-and the same overrides (`--width`, `--height`, `--pixel-rate`, `--f-black`,
-`--f-white`, `--f-hsync`, `--f-vsync`) on both sides. Sample rate is taken from
+and the same overrides (`--color`, `--width`, `--height`, `--pixel-rate`,
+`--f-black`, `--f-white`, `--f-hsync`, `--f-vsync`) on both sides. Sample rate is taken from
 the file on decode, so a 44.1 kHz recording of a 48 kHz encode is fine.
 
 Useful options:
@@ -99,6 +103,7 @@ Useful options:
 | `decode --smooth 2.5` | More frequency smoothing: softer, less snow. |
 | `decode --scale 8 --smooth-upscale` | Output upscaling: nearest-neighbour by default, bilinear with this flag. |
 | `decode --channel left` | Pick one channel of a stereo recording (default: mix). |
+| `--color yuv` | Colour on top of any preset (encode and decode). Each line gets about twice as long. |
 
 ### Live (experimental, untested)
 
@@ -132,6 +137,8 @@ modes need `sounddevice` and a desktop session (OpenCV windows). CI never runs t
   - Varispeed or tape-stop: shear and tearing.
   - Bitcrush: posterised noise.
   - Gating: torn lines.
+  - In colour, timing errors also shift the chroma against the luma (colour
+    fringing), and pitch shift with `--no-speed-comp` becomes a hue cast.
 - **Digital path:** the `clean*` presets use 2–9 kHz, so they need a clean,
   full-band path. Through a cassette they will mostly turn to noise, which can
   also be the point.
@@ -168,6 +175,23 @@ VSYNC is followed immediately by line 0's HSYNC, so the decoder sees one long
 7. Pixels: each pixel is the mean frequency over the central 60 % of its time
    cell.
 
+### Colour (`color: yuv`)
+
+Same mono channel, same sync tones; each line carries luma and then
+half-width chroma:
+
+```
+line:   | HSYNC | porch @ f_black | Y (W px) | U (W/2 px) | V (W/2 px) |
+```
+
+Y, U and V are full-range BT.601 (JPEG) YCbCr in [0, 1] and use the same
+`f_black..f_white` mapping as grey, so neutral chroma sits mid-band and chroma
+never reaches the sync band. The encoder area-averages chroma horizontally; the
+decoder reads it like luma and interpolates it back to full width. A line takes
+`t_hsync + t_porch + 2 * W / pixel_rate`, about twice as long as in grey, so the
+colour presets use smaller pictures. Mono WAVs and configs without `color`
+are unchanged.
+
 ### Presets
 
 | preset | size | sample rate | sync / black..white | pixel rate | line | audio per frame | fps |
@@ -177,6 +201,8 @@ VSYNC is followed immediately by line 0's HSYNC, so the decoder sees one long
 | `clean` | 96×72 | 48 kHz | 1000 / 1500, 2000..9000 Hz | 24000 px/s | 6 ms | 0.45 s | 2.2 |
 | `clean-fast` | 64×48 | 48 kHz | 1000 / 1500, 2000..9000 Hz | 24000 px/s | 4.3 ms | 0.22 s | 4.6 |
 | `clean-hires` | 160×120 | 48 kHz | 1000 / 1500, 2000..9000 Hz | 24000 px/s | 8.3 ms | 1.0 s | 1.0 |
+| `cassette-color` | 48×36 colour | 44.1 kHz | 800 / 1200, 1600..4000 Hz | 4000 px/s | 28 ms | 1.04 s | 0.96 |
+| `clean-color` | 96×72 colour | 48 kHz | 1000 / 1500, 2000..9000 Hz | 24000 px/s | 10 ms | 0.74 s | 1.4 |
 
 ### Bandwidth vs resolution
 
@@ -232,7 +258,7 @@ Actions*.
 ## Layout
 
 ```
-src/video_melt/core/    pure-numpy signal core (config, encode, decode): the reference implementation
+src/video_melt/core/    pure-numpy signal core (config, encode, decode, color): the reference implementation
 src/video_melt/io.py    OpenCV video / webcam / soundfile I/O
 src/video_melt/cli.py   `video-melt` console script
 src/video_melt/live.py  experimental sounddevice live modes
@@ -246,7 +272,7 @@ web/                    browser app: Vite + TypeScript, WebGL display, AudioWork
 
 ## Ideas / next steps
 
-- Colour: luma and chroma on separate stereo channels, or sequential R/G/B lines like SSTV Martin/Scottie.
+- ~~Colour~~ Done: YUV line-sequential (`--color yuv`). Still open: luma and chroma on separate stereo channels.
 - Stereo: put a pilot or sync tone on one channel for more robust sync.
 - Interlacing, or sending only changed lines (conditional replenishment), for more fps.
 - A digital-modem mode carrying real compressed video, for codec-style datamosh.

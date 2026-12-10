@@ -50,8 +50,9 @@ const handlers: Record<string, Handler> = {
     const frames = res.take_frames();
     const starts = res.take_starts();
     const stats = JSON.parse(res.stats) as DecodeStats;
+    const channels = res.channels;
     res.free();
-    return out({ frames, starts, stats, ms: performance.now() - t0 }, frames, starts);
+    return out({ frames, starts, stats, channels, ms: performance.now() - t0 }, frames, starts);
   },
 
   degrade: (m: { samples: Float32Array; sampleRate: number; params: unknown }) => {
@@ -59,8 +60,8 @@ const handlers: Record<string, Handler> = {
     return out(y, y);
   },
 
-  synthetic: (m: { t: number; width: number; height: number }) => {
-    const f = core.synthetic_frame(m.t, m.width, m.height);
+  synthetic: (m: { t: number; width: number; height: number; color: boolean }) => {
+    const f = core.synthetic_frame(m.t, m.width, m.height, m.color);
     return out(f, f);
   },
 

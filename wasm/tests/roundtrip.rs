@@ -3,10 +3,15 @@
 use video_melt_core::decode::{decode, decode_f32, DecodeOptions};
 use video_melt_core::encode::{encode_frames, frame_frequencies, StreamEncoder};
 use video_melt_core::tapesim::{degrade, dropout_envelope, tape_presets, Rng, TapeParams};
-use video_melt_core::{get_preset, presets, synthetic_clip, SignalConfig};
+use video_melt_core::color::rgb_to_yuv;
+use video_melt_core::{get_preset, presets, synthetic_clip, synthetic_clip_rgb, ColorMode, SignalConfig};
 
 fn clip(cfg: &SignalConfig, n: usize) -> Vec<Vec<f32>> {
-    synthetic_clip(n, cfg.width, cfg.height, cfg.realtime_fps())
+    if cfg.color == ColorMode::Yuv {
+        synthetic_clip_rgb(n, cfg.width, cfg.height, cfg.realtime_fps())
+    } else {
+        synthetic_clip(n, cfg.width, cfg.height, cfg.realtime_fps())
+    }
 }
 
 fn psnr(a: &[f32], b: &[f32]) -> f64 {
@@ -37,7 +42,7 @@ fn clean_roundtrip_all_presets() {
         let res = decode_f32(&audio, &cfg, DecodeOptions::default()).unwrap();
         assert_eq!(res.frames.len(), frames.len(), "{name}");
         for (src, out) in frames.iter().zip(&res.frames) {
-            assert_eq!(out.len(), cfg.width * cfg.height);
+            assert_eq!(out.len(), cfg.width * cfg.height * cfg.channels());
             assert!(psnr(src, out) > 22.0, "{name}");
             assert!(corr(src, out) > 0.95, "{name}");
         }
@@ -191,4 +196,92 @@ fn invalid_configs_are_rejected() {
         assert!(c.validate().is_err(), "{c:?}");
         assert!(decode(&[0.0; 10], &c, DecodeOptions::default()).is_err());
     }
+}
+
+// ---------------------------------------------------------------------------------- colour
+
+/// Mean RGB over the frame, ignoring a 2-pixel border.
+fn inner_mean_rgb(f: &[f32], cfg: &SignalConfig) -> [f64; 3] {
+    let (w, h) = (cfg.width, cfg.height);
+    let mut sum = [0.0f64; 3];
+    let mut n = 0.0;
+    for y in 2..h - 2 {
+        for x in 2..w - 2 {
+            for c in 0..3 {
+                sum[c] += f[(y * w + x) * 3 + c] as f64;
+            }
+            n += 1.0;
+        }
+    }
+    sum.map(|v| v / n)
+}
+
+#[test]
+fn color_config_defaults_and_json() {
+    let cfg: SignalConfig = serde_json::from_str(r#"{"width": 40}"#).unwrap();
+    assert_eq!(cfg.color, ColorMode::Mono);
+    let cfg: SignalConfig = serde_json::from_str(r#"{"color": "yuv"}"#).unwrap();
+    assert_eq!(cfg.channels(), 3);
+    assert!(serde_json::from_str::<SignalConfig>(r#"{"color": "rgb"}"#).is_err());
+    let c = get_preset("cassette-color").unwrap();
+    let m = SignalConfig { color: ColorMode::Mono, ..c.clone() };
+    assert!((c.t_line() - m.t_line() - 2.0 * c.chroma_width() as f64 / c.pixel_rate).abs() < 1e-12);
+    assert!(frame_frequencies(&vec![0.0; c.width * c.height], &c).is_err());
+}
+
+#[test]
+fn color_patches_keep_their_hue() {
+    for name in ["cassette-color", "clean-color"] {
+        let cfg = get_preset(name).unwrap();
+        let frames: Vec<Vec<f32>> = (0..3)
+            .map(|c| (0..cfg.width * cfg.height * 3).map(|i| if i % 3 == c { 0.9 } else { 0.1 }).collect())
+            .collect();
+        let res = decode_f32(&encode_frames(&frames, &cfg).unwrap(), &cfg, DecodeOptions::default()).unwrap();
+        assert_eq!(res.frames.len(), 3, "{name}");
+        assert_eq!(res.stats.channels, 3);
+        for (c, out) in res.frames.iter().enumerate() {
+            let m = inner_mean_rgb(out, &cfg);
+            let others = (0..3).filter(|&k| k != c).map(|k| m[k]).fold(0.0, f64::max);
+            assert!(m[c] - others > 0.5, "{name}: channel {c} mean {m:?}");
+        }
+    }
+}
+
+#[test]
+fn color_tape_sim_still_decodes() {
+    let cfg = get_preset("cassette-color").unwrap();
+    let frames = clip(&cfg, 6);
+    let p = TapeParams { speed: 0.99, wow_depth: 0.008, hiss_db: Some(-30.0), dropouts_per_min: 20.0, ..TapeParams::default() };
+    let y = degrade(&encode_frames(&frames, &cfg).unwrap(), cfg.sample_rate, &p).unwrap();
+    let res = decode_f32(&y, &cfg, DecodeOptions::default()).unwrap();
+    assert!((5..=7).contains(&res.frames.len()), "{:?}", res.stats);
+    for f in &res.frames {
+        assert_eq!(f.len(), cfg.width * cfg.height * 3);
+        assert!(f.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+    }
+}
+
+#[test]
+fn color_pitch_shift_without_speed_comp_shifts_hue() {
+    let cfg = get_preset("cassette-color").unwrap();
+    let frames = vec![vec![0.5f32; cfg.width * cfg.height * 3]; 4];
+    let audio = encode_frames(&frames, &cfg).unwrap();
+    let speed = 1.04;
+    let n = ((audio.len() - 1) as f64 / speed).ceil() as usize;
+    let y: Vec<f64> = (0..n)
+        .map(|i| {
+            let pos = i as f64 * speed;
+            let j = pos.floor() as usize;
+            let fr = pos - j as f64;
+            audio[j] as f64 + fr * (audio[(j + 1).min(audio.len() - 1)] as f64 - audio[j] as f64)
+        })
+        .collect();
+    let off = decode(&y, &cfg, DecodeOptions { speed_comp: false, ..Default::default() }).unwrap();
+    assert_eq!(off.frames.len(), 4, "{:?}", off.stats);
+    let m = inner_mean_rgb(off.frames.last().unwrap(), &cfg);
+    let (_, u, v) = rgb_to_yuv(m[0], m[1], m[2]);
+    assert!(u > 0.53 && v > 0.53, "u {u} v {v}");
+    let on = decode(&y, &cfg, DecodeOptions::default()).unwrap();
+    let m = inner_mean_rgb(on.frames.last().unwrap(), &cfg);
+    assert!(m.iter().all(|c| (c - 0.5).abs() < 0.05), "{m:?}");
 }

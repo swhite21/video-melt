@@ -47,7 +47,7 @@ fn encode_matches_python() {
     for case in m["encode"].as_array().unwrap() {
         let name = case["name"].as_str().unwrap();
         let cfg = cfg_of(case);
-        let n = cfg.width * cfg.height;
+        let n = cfg.width * cfg.height * cfg.channels();
         let flat = read_f32(&dir, case["frames"].as_str().unwrap());
         let frames: Vec<Vec<f32>> = flat.chunks_exact(n).map(|c| c.to_vec()).collect();
         assert_eq!(frames.len() as u64, case["n_frames"].as_u64().unwrap());
@@ -106,7 +106,8 @@ fn decode_matches_python() {
             assert!((a - b).abs() <= 2, "{name}: frame start {a} vs python {b}");
         }
 
-        let n = cfg.width * cfg.height;
+        assert_eq!(res.stats.channels as u64, st["channels"].as_u64().unwrap(), "{name}: channels");
+        let n = cfg.width * cfg.height * cfg.channels();
         let want = read_f32(&dir, case["decoded"].as_str().unwrap());
         let mut worst = f64::INFINITY;
         for (i, (got, exp)) in res.frames.iter().zip(want.chunks_exact(n)).enumerate() {

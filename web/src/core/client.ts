@@ -71,7 +71,7 @@ export class CoreClient {
     return this.call<null>("encoderFree", { key });
   }
   decode(samples: Float32Array, cfg: SignalConfig, opts: DecodeOptions) {
-    return this.call<{ frames: Float32Array; starts: Float64Array; stats: DecodeStats; ms: number }>("decode", {
+    return this.call<{ frames: Float32Array; starts: Float64Array; stats: DecodeStats; channels: number; ms: number }>("decode", {
       samples,
       cfg,
       opts,
@@ -80,8 +80,9 @@ export class CoreClient {
   degrade(samples: Float32Array, sampleRate: number, params: TapeParams) {
     return this.call<Float32Array>("degrade", { samples, sampleRate, params });
   }
-  synthetic(t: number, width: number, height: number) {
-    return this.call<Float32Array>("synthetic", { t, width, height });
+  /** Test clip frame: W x H luma, or W x H x 3 RGB if `color`. */
+  synthetic(t: number, width: number, height: number, color = false) {
+    return this.call<Float32Array>("synthetic", { t, width, height, color });
   }
   rxStart(cfg: SignalConfig, opts: DecodeOptions, port: MessagePort) {
     return this.call<null>("rxStart", { cfg, opts, port }, [port]);

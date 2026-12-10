@@ -1,10 +1,11 @@
-// WebGL2 display for decoded luma frames.
+// WebGL2 display for decoded frames: luma (W x H floats) or colour (W x H x 3 interleaved RGB).
 //
-// A frame (W x H floats in [0,1]) is uploaded as an R8 texture and drawn to a canvas of
+// A frame (values in [0,1]) is uploaded as an R8 or RGB8 texture and drawn to a canvas of
 // W*scale x H*scale pixels, with nearest (CLI default) or bilinear (--smooth-upscale)
 // sampling. Optional display effects run in the shader: phosphor persistence (ping-pong
 // framebuffers), scanlines and a monitor tint. With effects off the output matches the
-// CLI's upscaled frames.
+// CLI's upscaled frames. The "mono" tint shows frames as they are (white for luma,
+// true colour for RGB); the other tints turn colour into a single-phosphor monitor.
 
 export type Tint = "mono" | "green" | "amber" | "blue";
 
@@ -29,8 +30,9 @@ const VERT = `#version 300 es
 out vec2 vUv;
 void main() {
   vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+  // one oversized triangle: clip -1..3, so p = 0..1 across the viewport.
   // texture row 0 is the top image row
-  vUv = vec2(p.x * 0.5, 1.0 - p.y * 0.5);
+  vUv = vec2(p.x, 1.0 - p.y);
   gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
 }`;
 
@@ -41,11 +43,13 @@ in vec2 vUv;
 uniform sampler2D uFrame;
 uniform sampler2D uPrev;
 uniform float uPersist;
+uniform float uGrey;
 out vec4 o;
 void main() {
-  float v = texture(uFrame, vUv).r;
-  float p = texture(uPrev, vec2(vUv.x, 1.0 - vUv.y)).r;
-  o = vec4(vec3(max(v, mix(v, p, uPersist))), 1.0);
+  vec3 t = texture(uFrame, vUv).rgb;
+  vec3 v = uGrey > 0.5 ? t.rrr : t;
+  vec3 p = texture(uPrev, vec2(vUv.x, 1.0 - vUv.y)).rgb;
+  o = vec4(max(v, mix(v, p, uPersist)), 1.0);
 }`;
 
 // pass 2: to screen with scanlines + tint
@@ -57,13 +61,17 @@ uniform float uFlip;
 uniform float uScan;
 uniform float uRows;
 uniform vec3 uTint;
+uniform float uGrey;     // source texture is single-channel (R8): read .rrr
+uniform float uMonitor;  // tinted monitor: collapse colour to luma first
 out vec4 o;
 void main() {
   vec2 uv = uFlip > 0.5 ? vec2(vUv.x, 1.0 - vUv.y) : vUv;
-  float v = texture(uImg, uv).r;
+  vec3 t = texture(uImg, uv).rgb;
+  vec3 c = uGrey > 0.5 ? t.rrr : t;
+  if (uMonitor > 0.5) c = vec3(dot(c, vec3(0.299, 0.587, 0.114)));
   float row = fract(vUv.y * uRows);
   float scan = 1.0 - uScan * (0.5 - 0.5 * cos(6.2831853 * row));
-  o = vec4(v * scan * uTint, 1.0);
+  o = vec4(c * scan * uTint, 1.0);
 }`;
 
 function compile(gl: WebGL2RenderingContext, vs: string, fs: string): WebGLProgram {
@@ -83,7 +91,7 @@ function compile(gl: WebGL2RenderingContext, vs: string, fs: string): WebGLProgr
   return prog;
 }
 
-export class LumaRenderer {
+export class FrameRenderer {
   readonly canvas: HTMLCanvasElement;
   private gl: WebGL2RenderingContext;
   private accum: WebGLProgram;
@@ -93,6 +101,7 @@ export class LumaRenderer {
   private ppIndex = 0;
   private w = 0;
   private h = 0;
+  private channels = 1;
   private bytes = new Uint8Array(0);
   private last: Float32Array | null = null;
   opts: DisplayOptions = { ...DEFAULT_DISPLAY };
@@ -128,7 +137,6 @@ export class LumaRenderer {
     this.h = h;
     this.canvas.width = w * this.opts.scale;
     this.canvas.height = h * this.opts.scale;
-    this.bytes = new Uint8Array(w * h);
     for (const p of this.pingpong) {
       gl.deleteTexture(p.tex);
       gl.deleteFramebuffer(p.fb);
@@ -152,16 +160,24 @@ export class LumaRenderer {
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
   }
 
-  /** Draw one W x H frame. `fresh` = a new frame (advances phosphor persistence). */
+  /**
+   * Draw one frame: W x H luma values, or W x H x 3 interleaved RGB (told apart by length).
+   * `fresh` = a new frame (advances phosphor persistence).
+   */
   draw(frame: Float32Array, w: number, h: number, fresh = true) {
     const gl = this.gl;
     if (w !== this.w || h !== this.h || this.canvas.width !== w * this.opts.scale) this.resize(w, h);
     this.last = frame;
+    const nch = frame.length >= w * h * 3 ? 3 : 1;
+    this.channels = nch;
+    if (this.bytes.length !== w * h * nch) this.bytes = new Uint8Array(w * h * nch);
     const b = this.bytes;
     for (let i = 0; i < b.length; i++) b[i] = Math.round(Math.min(1, Math.max(0, frame[i])) * 255);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.frameTex);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, w, h, 0, gl.RED, gl.UNSIGNED_BYTE, b);
+    if (nch === 3) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB8, w, h, 0, gl.RGB, gl.UNSIGNED_BYTE, b);
+    else gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, w, h, 0, gl.RED, gl.UNSIGNED_BYTE, b);
+    const grey = nch === 1 ? 1 : 0;
     const filt = this.opts.smooth ? gl.LINEAR : gl.NEAREST;
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filt);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filt);
@@ -185,6 +201,7 @@ export class LumaRenderer {
         gl.uniform1i(gl.getUniformLocation(this.accum, "uFrame"), 0);
         gl.uniform1i(gl.getUniformLocation(this.accum, "uPrev"), 1);
         gl.uniform1f(gl.getUniformLocation(this.accum, "uPersist"), this.opts.persistence);
+        gl.uniform1f(gl.getUniformLocation(this.accum, "uGrey"), grey);
         gl.drawArrays(gl.TRIANGLES, 0, 3);
         gl.bindFramebuffer(gl.FRAMEBUFFER, null);
         this.ppIndex = 1 - this.ppIndex;
@@ -200,6 +217,9 @@ export class LumaRenderer {
     gl.uniform1f(gl.getUniformLocation(this.screen, "uScan"), this.opts.scanlines);
     gl.uniform1f(gl.getUniformLocation(this.screen, "uRows"), h);
     gl.uniform3fv(gl.getUniformLocation(this.screen, "uTint"), TINTS[this.opts.tint]);
+    // the accumulation buffer is already RGB (grey expanded in pass 1)
+    gl.uniform1f(gl.getUniformLocation(this.screen, "uGrey"), src === this.frameTex ? grey : 0);
+    gl.uniform1f(gl.getUniformLocation(this.screen, "uMonitor"), this.opts.tint !== "mono" && this.channels === 3 ? 1 : 0);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
 

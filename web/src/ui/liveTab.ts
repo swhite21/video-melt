@@ -3,8 +3,8 @@
 // rate, so "internal loopback" can wire TX straight into RX with no hardware.
 import workletUrl from "../audio/worklets.js?url&no-inline";
 import { CoreClient } from "../core/client";
-import { LumaRenderer } from "../gl/renderer";
-import { LumaGrabber, listDevices, openWebcam, stopStream } from "../media/capture";
+import { FrameRenderer } from "../gl/renderer";
+import { FrameGrabber, listDevices, openWebcam, stopStream } from "../media/capture";
 import type { AppState } from "../state";
 import type { DecodeOptions, DecodeStats, SignalConfig } from "../types";
 import { button, checkbox, clear, errorText, field, h, slider, toast } from "./dom";
@@ -61,7 +61,7 @@ export function liveTab(state: AppState): HTMLElement {
   const camSel = h("select", { "aria-label": "Camera" });
   const outSel = h("select", { "aria-label": "Audio output" });
   const txCanvas = h("canvas", { class: "screen small", width: 320, height: 240, "aria-label": "Transmitted picture" });
-  const txRenderer = new LumaRenderer(txCanvas);
+  const txRenderer = new FrameRenderer(txCanvas);
   const txStatus = h("p", { class: "status" }, "Stopped.");
   const txBtn = button("Start transmitting", () => (tx ? stopTx() : startTx()), "primary");
   const level = slider("Output level", {
@@ -101,7 +101,7 @@ export function liveTab(state: AppState): HTMLElement {
       const frameSamples = Math.round(info.config.t_frame * cfg.sample_rate);
       const cam = await openWebcam(camSel.value || undefined);
       refreshDevices();
-      const grab = new LumaGrabber(cfg.width, cfg.height);
+      const grab = new FrameGrabber(cfg.width, cfg.height, cfg.color === "yuv");
       const key = await state.core.encoderNew(cfg);
       const node = new AudioWorkletNode(c, "vm-player", {
         numberOfInputs: 0,
@@ -193,7 +193,7 @@ export function liveTab(state: AppState): HTMLElement {
     ),
   );
   const rxCanvas = h("canvas", { class: "screen", width: 512, height: 384, "aria-label": "Received picture" });
-  const rxRenderer = new LumaRenderer(rxCanvas);
+  const rxRenderer = new FrameRenderer(rxCanvas);
   rxRenderer.setOptions({ persistence: 0 });
   const rxStatus = h("p", { class: "status" }, "Stopped.");
   const rxStats = h("dl", { class: "stats compact" });

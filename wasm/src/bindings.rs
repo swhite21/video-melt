@@ -55,7 +55,8 @@ impl Encoder {
         self.inner.tone(freq, seconds)
     }
 
-    /// One row-major (height, width) luma frame in [0, 1] -> audio samples.
+    /// One row-major (height, width) luma frame in [0, 1], or (height, width, 3) interleaved
+    /// RGB when the config's `color` is "yuv" -> audio samples.
     pub fn encode_frame(&mut self, frame: &[f32]) -> Result<Vec<f32>, JsError> {
         self.inner.encode_frame(frame).map_err(|e| JsError::new(&e))
     }
@@ -66,11 +67,12 @@ pub struct DecodeOutput {
     frames: Vec<f32>,
     starts: Vec<f64>,
     stats: String,
+    channels: usize,
 }
 
 #[wasm_bindgen]
 impl DecodeOutput {
-    /// All frames concatenated: n * height * width values in [0, 1].
+    /// All frames concatenated: n * height * width * channels values in [0, 1].
     pub fn take_frames(&mut self) -> Vec<f32> {
         std::mem::take(&mut self.frames)
     }
@@ -84,6 +86,12 @@ impl DecodeOutput {
     pub fn stats(&self) -> String {
         self.stats.clone()
     }
+
+    /// Values per pixel: 1 (luma) or 3 (interleaved RGB).
+    #[wasm_bindgen(getter)]
+    pub fn channels(&self) -> usize {
+        self.channels
+    }
 }
 
 /// Decode mono audio. `cfg_json.sample_rate` must be the audio's sample rate.
@@ -91,7 +99,7 @@ impl DecodeOutput {
 pub fn decode(samples: &[f32], cfg_json: &str, hold: bool, speed_comp: bool, smooth: f64) -> Result<DecodeOutput, JsError> {
     let cfg = parse_cfg(cfg_json)?;
     let res = decode_f32(samples, &cfg, DecodeOptions { hold, speed_comp, smooth }).map_err(|e| JsError::new(&e))?;
-    let mut frames = Vec::with_capacity(res.frames.len() * cfg.width * cfg.height);
+    let mut frames = Vec::with_capacity(res.frames.len() * cfg.width * cfg.height * cfg.channels());
     for f in &res.frames {
         frames.extend_from_slice(f);
     }
@@ -99,6 +107,7 @@ pub fn decode(samples: &[f32], cfg_json: &str, hold: bool, speed_comp: bool, smo
         frames,
         starts: res.frame_starts.iter().map(|&s| s as f64).collect(),
         stats: serde_json::to_string(&res.stats).unwrap(),
+        channels: cfg.channels(),
     })
 }
 
@@ -119,7 +128,12 @@ pub fn degrade(samples: &[f32], sample_rate: u32, params_json: &str) -> Result<V
     tapesim::degrade(samples, sample_rate, &p).map_err(|e| JsError::new(&e))
 }
 
+/// Built-in test clip frame: (height, width) luma, or (height, width, 3) RGB if `color`.
 #[wasm_bindgen]
-pub fn synthetic_frame(t: f64, width: usize, height: usize) -> Vec<f32> {
-    synthetic::synthetic_frame(t, width, height)
+pub fn synthetic_frame(t: f64, width: usize, height: usize, color: bool) -> Vec<f32> {
+    if color {
+        synthetic::synthetic_frame_rgb(t, width, height)
+    } else {
+        synthetic::synthetic_frame(t, width, height)
+    }
 }

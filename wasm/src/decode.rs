@@ -15,7 +15,8 @@ use rustfft::num_complex::Complex64;
 use rustfft::FftPlanner;
 use serde::Serialize;
 
-use crate::config::{py_round, SignalConfig};
+use crate::color::{chroma_upsample, yuv_to_rgb};
+use crate::config::{py_round, ColorMode, SignalConfig};
 
 // --------------------------------------------------------------------------- DSP helpers
 
@@ -299,11 +300,13 @@ pub struct DecodeStats {
     pub flywheel_frames: usize,
     pub pitch: f64,
     pub line_period_ratio: f64,
+    /// values per pixel in the frames: 1 (luma) or 3 (RGB)
+    pub channels: usize,
 }
 
 #[derive(Clone, Debug)]
 pub struct DecodeResult {
-    /// each row-major (height, width), values in [0, 1]
+    /// each row-major (height, width) luma, or (height, width, 3) interleaved RGB in yuv mode; values in [0, 1]
     pub frames: Vec<Vec<f32>>,
     /// sample index where each frame began
     pub frame_starts: Vec<i64>,
@@ -336,6 +339,8 @@ struct LineReader {
     t_nom: f64,
     t_porch: f64,
     t_pixels: f64,
+    /// yuv mode: chroma cells per segment and segment duration (None in mono)
+    chroma: Option<(usize, f64)>,
     fb: f64,
     fspan: f64,
 }
@@ -356,26 +361,45 @@ impl LineReader {
         slope * (pos - j as f64) + self.cs[j]
     }
 
-    fn read(&self, sync_end: f64, t_est: f64) -> Vec<f32> {
-        let w = self.w as f64;
-        let half = 0.3 / w;
+    /// Mean value (in [0, 1]) of each of `cells` cells of the segment starting `offset` s after the sync.
+    fn segment(&self, sync_end: f64, t_est: f64, offset: f64, dur: f64, cells: usize) -> Vec<f64> {
+        let nc = cells as f64;
+        let half = 0.3 / nc;
         let sc = t_est / self.t_nom;
-        let start = sync_end + self.t_porch * self.sr * sc;
-        let span = self.t_pixels * self.sr * sc;
-        (0..self.w)
+        let start = sync_end + offset * self.sr * sc;
+        let span = dur * self.sr * sc;
+        (0..cells)
             .map(|i| {
-                let centre = (i as f64 + 0.5) / w;
+                let centre = (i as f64 + 0.5) / nc;
                 let a = (start + span * (centre - half)).clamp(0.0, self.n);
                 let b = (start + span * (centre + half)).clamp(0.0, self.n);
                 let width = b - a;
                 let mean = if width > 1e-9 { (self.cs_at(b) - self.cs_at(a)) / width.max(1e-9) } else { self.fb };
-                ((mean - self.fb) / self.fspan).clamp(0.0, 1.0) as f32
+                ((mean - self.fb) / self.fspan).clamp(0.0, 1.0)
             })
             .collect()
+    }
+
+    /// One line: `w` luma values, or `w * 3` interleaved RGB values in yuv mode.
+    fn read(&self, sync_end: f64, t_est: f64) -> Vec<f32> {
+        let luma = self.segment(sync_end, t_est, self.t_porch, self.t_pixels, self.w);
+        let Some((wc, t_chroma)) = self.chroma else {
+            return luma.iter().map(|&v| v as f32).collect();
+        };
+        let t_u = self.t_porch + self.t_pixels;
+        let t_v = t_u + t_chroma;
+        let cu = chroma_upsample(&self.segment(sync_end, t_est, t_u, t_chroma, wc), self.w);
+        let cv = chroma_upsample(&self.segment(sync_end, t_est, t_v, t_chroma, wc), self.w);
+        let mut out = Vec::with_capacity(self.w * 3);
+        for x in 0..self.w {
+            out.extend(yuv_to_rgb(luma[x], cu[x], cv[x]).map(|v| v as f32));
+        }
+        out
     }
 }
 
 struct Assembler {
+    /// values per row: width * channels
     w: usize,
     h: usize,
     hold: bool,
@@ -478,17 +502,19 @@ pub fn decode(x: &[f64], cfg: &SignalConfig, opts: DecodeOptions) -> Result<Deco
         t_nom,
         t_porch: cfg.t_porch,
         t_pixels: cfg.t_pixels(),
+        chroma: (cfg.color == ColorMode::Yuv).then(|| (cfg.chroma_width(), cfg.t_chroma())),
         fb: fcfg.f_black,
         fspan: fcfg.f_white - fcfg.f_black,
     };
 
+    let ch = cfg.channels();
     let mut asm = Assembler {
-        w,
+        w: w * ch,
         h,
         hold: opts.hold,
         frames: Vec::new(),
         starts: Vec::new(),
-        prev: vec![0.0; w * h],
+        prev: vec![0.0; w * h * ch],
         cur: None,
         written: vec![false; h],
         line: 0,
@@ -556,6 +582,7 @@ pub fn decode(x: &[f64], cfg: &SignalConfig, opts: DecodeOptions) -> Result<Deco
         flywheel_frames: asm.flywheel_frames,
         pitch,
         line_period_ratio: t_global / t_nom,
+        channels: ch,
     };
     Ok(DecodeResult { frames: asm.frames, frame_starts: asm.starts, sample_rate: cfg.sample_rate, stats })
 }

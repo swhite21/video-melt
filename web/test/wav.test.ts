@@ -27,6 +27,12 @@ describe("wav", () => {
     });
   }
 
+  it("keeps the colour mode in the vmlt chunk", () => {
+    const colour = { ...cfg, color: "yuv" } as SignalConfig;
+    const w = parseWav(encodeWav([sine(100, 440, 22050)], 22050, "PCM_16", colour))!;
+    expect(w.format?.color).toBe("yuv");
+  });
+
   it("works without metadata and rejects non-WAV data", () => {
     const w = parseWav(encodeWav([sine(10, 100, 8000)], 8000))!;
     expect(w.format).toBeUndefined();

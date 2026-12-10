@@ -71,6 +71,7 @@ export async function recordVideo(
 /** All frames as PNGs (frame_00000.png ...), upscaled like io.upscale(). */
 export async function pngZip(d: Decoded, scale: number, smooth: boolean, onProgress: (i: number, n: number) => void): Promise<Blob> {
   const { width: w, height: h } = d;
+  const ch = d.channels;
   const n = d.starts.length;
   const small = document.createElement("canvas");
   small.width = w;
@@ -84,10 +85,16 @@ export async function pngZip(d: Decoded, scale: number, smooth: boolean, onProgr
   const img = sctx.createImageData(w, h);
   const files: Record<string, Uint8Array> = {};
   for (let k = 0; k < n; k++) {
-    const f = d.frames.subarray(k * w * h, (k + 1) * w * h);
+    const f = d.frames.subarray(k * w * h * ch, (k + 1) * w * h * ch);
+    const byte = (x: number) => Math.round(Math.min(1, Math.max(0, x)) * 255);
     for (let i = 0; i < w * h; i++) {
-      const v = Math.round(Math.min(1, Math.max(0, f[i])) * 255);
-      img.data[i * 4] = img.data[i * 4 + 1] = img.data[i * 4 + 2] = v;
+      if (ch === 3) {
+        img.data[i * 4] = byte(f[i * 3]);
+        img.data[i * 4 + 1] = byte(f[i * 3 + 1]);
+        img.data[i * 4 + 2] = byte(f[i * 3 + 2]);
+      } else {
+        img.data[i * 4] = img.data[i * 4 + 1] = img.data[i * 4 + 2] = byte(f[i]);
+      }
       img.data[i * 4 + 3] = 255;
     }
     sctx.putImageData(img, 0, 0);

@@ -13,6 +13,19 @@ import numpy as np
 from .core.config import SignalConfig
 
 
+def to_frame(frame_bgr: np.ndarray, cfg: SignalConfig) -> np.ndarray:
+    """Camera/video frame -> what the encoder takes: (H, W) luma, or (H, W, 3) RGB in yuv mode."""
+    import cv2
+
+    if cfg.color == "yuv":
+        if frame_bgr.ndim == 2:
+            frame_bgr = cv2.cvtColor(frame_bgr, cv2.COLOR_GRAY2BGR)
+        rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+        small = cv2.resize(rgb, (cfg.width, cfg.height), interpolation=cv2.INTER_AREA)
+        return small.astype(np.float32) / 255.0
+    return to_luma(frame_bgr, cfg)
+
+
 def to_luma(frame_bgr: np.ndarray, cfg: SignalConfig) -> np.ndarray:
     import cv2
 
@@ -38,7 +51,8 @@ def read_frames(
     max_frames: int | None = None,
     duration: float | None = None,
 ) -> Iterator[np.ndarray]:
-    """Yield (H, W) luminance frames from a video file or webcam index.
+    """Yield frames from a video file or webcam index: (H, W) luminance, or
+    (H, W, 3) RGB when cfg.color == "yuv".
 
     mode="realtime": pick the source frame that matches the audio clock, so the
         decoded video stays in sync with real time (motion is temporally
@@ -80,7 +94,7 @@ def read_frames(
             src_idx += 1
             if take:
                 produced += 1
-                yield to_luma(frame, cfg)
+                yield to_frame(frame, cfg)
     finally:
         cap.release()
 
@@ -97,7 +111,7 @@ def _read_webcam(cap, cfg: SignalConfig, limit: int | None) -> Iterator[np.ndarr
         if not ok:
             break
         produced += 1
-        yield to_luma(frame, cfg)
+        yield to_frame(frame, cfg)
 
 
 def write_wav(path: str | Path, samples: np.ndarray, sr: int, subtype: str = "PCM_16") -> None:
@@ -123,11 +137,14 @@ def read_wav(path: str | Path, channel: str = "mix") -> tuple[np.ndarray, int]:
 
 
 def upscale(frame: np.ndarray, scale: int, smooth: bool = False) -> np.ndarray:
+    """Frame in [0, 1] -> uint8 image for OpenCV: grey stays grey, RGB becomes BGR."""
     import cv2
 
     img = (np.clip(frame, 0, 1) * 255).astype(np.uint8)
+    if img.ndim == 3:
+        img = np.ascontiguousarray(img[..., ::-1])  # RGB -> BGR
     if scale > 1:
-        h, w = img.shape
+        h, w = img.shape[:2]
         interp = cv2.INTER_LINEAR if smooth else cv2.INTER_NEAREST
         img = cv2.resize(img, (w * scale, h * scale), interpolation=interp)
     return img
@@ -155,7 +172,7 @@ def write_video(
     if not frames:
         raise ValueError("no frames to write")
     path = Path(path)
-    h, w = frames[0].shape
+    h, w = frames[0].shape[:2]
     size = (w * scale, h * scale)
     t0 = frame_times[0]
     end = total_duration if total_duration is not None else frame_times[-1] + (
@@ -163,7 +180,7 @@ def write_video(
     )
     n_out = max(1, int(round((end - t0) * out_fps)))
     tmp = path.with_suffix(".noaudio.mp4") if audio_path else path
-    writer = cv2.VideoWriter(str(tmp), cv2.VideoWriter_fourcc(*"mp4v"), out_fps, size, isColor=False)
+    writer = cv2.VideoWriter(str(tmp), cv2.VideoWriter_fourcc(*"mp4v"), out_fps, size, isColor=frames[0].ndim == 3)
     if not writer.isOpened():
         raise RuntimeError(f"could not open video writer for {tmp}")
     times = np.asarray(frame_times)

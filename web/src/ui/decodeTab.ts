@@ -1,7 +1,7 @@
 // 3 · Decode: audio -> frames, played back in WebGL in sync with the audio, plus export.
 import { pickChannel, type ChannelChoice } from "../audio/wav";
 import { pngZip, recordVideo, recorderMime } from "../export";
-import { DEFAULT_DISPLAY, LumaRenderer, type DisplayOptions, type Tint } from "../gl/renderer";
+import { DEFAULT_DISPLAY, FrameRenderer, type DisplayOptions, type Tint } from "../gl/renderer";
 import type { AppState } from "../state";
 import type { Clip, DecodeOptions, Decoded } from "../types";
 import { clipPicker, slug } from "./clips";
@@ -108,7 +108,7 @@ export function decodeTab(state: AppState): HTMLElement {
       const mono = pickChannel(c.channels, channel);
       const r = await state.core.decode(mono, cfg, opts);
       if (seq !== decodeSeq) return;
-      decoded = { frames: r.frames, starts: r.starts, width: cfg.width, height: cfg.height, sampleRate: c.sampleRate, stats: r.stats };
+      decoded = { frames: r.frames, starts: r.starts, width: cfg.width, height: cfg.height, channels: r.channels, sampleRate: c.sampleRate, stats: r.stats };
       shownFrame = -1;
       status.textContent = r.stats.frames
         ? `Decoded ${r.stats.frames} frames in ${(r.ms / 1000).toFixed(2)} s.`
@@ -127,7 +127,7 @@ export function decodeTab(state: AppState): HTMLElement {
 
   // ---- player
   const canvas = h("canvas", { class: "screen", width: 512, height: 384, "aria-label": "Decoded video" });
-  const renderer = new LumaRenderer(canvas);
+  const renderer = new FrameRenderer(canvas);
   let ctx: AudioContext | null = null;
   let buffer: AudioBuffer | null = null;
   let bufferClip: Clip | undefined;
@@ -171,7 +171,7 @@ export function decodeTab(state: AppState): HTMLElement {
     frameLabel.textContent = `frame ${k + 1} / ${decoded.starts.length}`;
     if (k === shownFrame) return;
     shownFrame = k;
-    const n = decoded.width * decoded.height;
+    const n = decoded.width * decoded.height * decoded.channels;
     renderer.draw(decoded.frames.subarray(k * n, (k + 1) * n), decoded.width, decoded.height, true);
   }
 
@@ -249,7 +249,7 @@ export function decodeTab(state: AppState): HTMLElement {
   const scan = slider("Scanlines", { min: 0, max: 1, step: 0.05, value: 0, format: (v) => (v ? v.toFixed(2) : "off"), onInput: (v) => setDisplay({ scanlines: v }) });
   const tint = select<Tint>(
     [
-      { value: "mono", label: "Mono" },
+      { value: "mono", label: "None" },
       { value: "green", label: "Green phosphor" },
       { value: "amber", label: "Amber" },
       { value: "blue", label: "Blue" },
