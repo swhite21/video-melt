@@ -3,11 +3,12 @@
 // rate, so "internal loopback" can wire TX straight into RX with no hardware.
 import workletUrl from "../audio/worklets.js?url&no-inline";
 import { CoreClient } from "../core/client";
+import { LiveRecording, recorderMime } from "../export";
 import { FrameRenderer } from "../gl/renderer";
 import { FrameGrabber, listDevices, openWebcam, stopStream } from "../media/capture";
 import type { AppState } from "../state";
 import { audioChannels, type DecodeOptions, type DecodeStats, type SignalConfig } from "../types";
-import { button, checkbox, clear, errorText, field, h, slider, toast } from "./dom";
+import { button, checkbox, clear, download, errorText, field, fmtTime, h, slider, toast } from "./dom";
 
 interface Tx {
   node: AudioWorkletNode;
@@ -19,12 +20,15 @@ interface Tx {
 
 interface Rx {
   node: AudioWorkletNode;
+  /** everything received passes through here on its way to `node` (and to a recording) */
+  tap: GainNode;
   sink: GainNode;
   source: AudioNode | null;
   stream: MediaStream | null;
   core: CoreClient;
   off: () => void;
   stereo: boolean;
+  gotFrame: boolean;
 }
 
 export function liveTab(state: AppState): HTMLElement {
@@ -242,7 +246,7 @@ export function liveTab(state: AppState): HTMLElement {
   async function connectRxSource() {
     if (!rx || !ctx) return;
     try {
-      rx.source?.disconnect(rx.node);
+      rx.source?.disconnect(rx.tap);
     } catch {
       /* already disconnected */
     }
@@ -254,7 +258,7 @@ export function liveTab(state: AppState): HTMLElement {
         rxStatus.textContent = "Loopback: waiting for the transmitter. Press Start transmitting.";
         return;
       }
-      tx.node.connect(rx.node);
+      tx.node.connect(rx.tap);
       rx.source = tx.node;
     } else {
       if (!navigator.mediaDevices?.getUserMedia) throw new Error("audio input needs a secure (https) page");
@@ -269,7 +273,7 @@ export function liveTab(state: AppState): HTMLElement {
       });
       refreshDevices();
       const src = ctx.createMediaStreamSource(stream);
-      src.connect(rx.node);
+      src.connect(rx.tap);
       rx.source = src;
       rx.stream = stream;
       const inChannels = stream.getAudioTracks()[0]?.getSettings().channelCount;
@@ -298,6 +302,8 @@ export function liveTab(state: AppState): HTMLElement {
       const sink = c.createGain();
       sink.gain.value = 0;
       node.connect(sink).connect(c.destination);
+      const tap = c.createGain();
+      tap.connect(node);
       node.port.onmessage = (e) => e.data.peak !== undefined && showPeak(e.data.peak);
       const core = new CoreClient();
       const chan = new MessageChannel();
@@ -305,6 +311,10 @@ export function liveTab(state: AppState): HTMLElement {
       await core.rxStart(cfg, rxOpts, chan.port2);
       const off = core.on("rx", (d: { frame: Float32Array; stats: DecodeStats & { complete: number } }) => {
         rxRenderer.draw(d.frame, cfg.width, cfg.height);
+        if (rx && !rx.gotFrame) {
+          rx.gotFrame = true;
+          renderRec();
+        }
         rxStatus.textContent = "Receiving.";
         clear(rxStats);
         const s = d.stats;
@@ -316,7 +326,7 @@ export function liveTab(state: AppState): HTMLElement {
         ])
           rxStats.append(h("dt", null, k), h("dd", null, v));
       });
-      rx = { node, sink, source: null, stream: null, core, off, stereo };
+      rx = { node, tap, sink, source: null, stream: null, core, off, stereo, gotFrame: false };
       await connectRxSource();
       await c.resume();
       rxBtn.textContent = "Stop receiving";
@@ -329,15 +339,18 @@ export function liveTab(state: AppState): HTMLElement {
   }
 
   async function stopRx() {
+    await stopRecording();
     const r = rx;
     rx = null;
+    renderRec();
     if (r) {
       r.off();
       try {
-        r.source?.disconnect(r.node);
+        r.source?.disconnect(r.tap);
       } catch {
         /* already disconnected */
       }
+      r.tap.disconnect();
       stopStream(r.stream);
       r.node.port.onmessage = null;
       r.node.disconnect();
@@ -350,6 +363,55 @@ export function liveTab(state: AppState): HTMLElement {
     showPeak(0);
     await maybeCloseCtx();
   }
+
+  // ------------------------------------------------------------------ recording
+  const mime = recorderMime();
+  let recording: LiveRecording | null = null;
+  let recTimer: ReturnType<typeof setInterval> | undefined;
+  let recAudio = true;
+  const recLabel = `Record${mime ? ` (.${mime.ext})` : ""}`;
+  const recBtn = button(recLabel, () => (recording ? stopRecording() : startRecording()));
+  const recStatus = h("p", { class: "status" });
+  const recAudioBox = checkbox("Include the received audio", recAudio, (v) => (recAudio = v));
+  if (!mime) recStatus.textContent = "This browser cannot record video (no MediaRecorder).";
+
+  function renderRec() {
+    recBtn.disabled = !mime || (!recording && !rx?.gotFrame);
+    recBtn.classList.toggle("recording", !!recording);
+    recAudioBox.querySelector("input")!.disabled = !!recording;
+    if (recording) recBtn.textContent = `■ Stop recording · ${fmtTime(recording.seconds)}`;
+    else recBtn.textContent = recLabel;
+  }
+
+  function startRecording() {
+    if (!rx || !ctx || recording) return;
+    try {
+      recording = new LiveRecording(rxCanvas, () => rxRenderer.redraw(), recAudio ? { ctx, node: rx.tap } : null);
+      recStatus.textContent = "Recording the received picture…";
+      recTimer = setInterval(renderRec, 200);
+    } catch (err) {
+      toast(`Recording failed: ${errorText(err)}`, "error");
+    }
+    renderRec();
+  }
+
+  async function stopRecording() {
+    const r = recording;
+    if (!r) return;
+    recording = null;
+    clearInterval(recTimer);
+    renderRec();
+    try {
+      const secs = r.seconds;
+      const blob = await r.stop();
+      const stamp = new Date().toISOString().slice(0, 19).replace("T", "_").replaceAll(":", "-");
+      download(blob, `video-melt_live_${stamp}.${r.ext}`);
+      recStatus.textContent = `Saved ${fmtTime(secs)} (${(blob.size / 1e6).toFixed(1)} MB).`;
+    } catch (err) {
+      recStatus.textContent = `Error: ${errorText(err)}`;
+    }
+  }
+  renderRec();
 
   // format changes need a new AudioContext / encoder: stop everything
   state.addEventListener("format", () => {
@@ -414,8 +476,10 @@ export function liveTab(state: AppState): HTMLElement {
         smooth,
         meter,
         h("div", { class: "screen-wrap" }, rxCanvas),
-        h("div", { class: "actions" }, rxBtn),
+        h("div", { class: "actions" }, rxBtn, recBtn),
         rxStatus,
+        recAudioBox,
+        recStatus,
         rxStats,
       ),
     ),

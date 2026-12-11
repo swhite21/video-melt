@@ -1,6 +1,7 @@
 // Exports for decoded video: a real-time recording of the WebGL canvas with the audio
 // track (replaces `decode -o out.mp4 --with-audio`), or the frames as PNGs in a zip
-// (replaces `--frames-dir`).
+// (replaces `--frames-dir`), and open-ended recordings of the live picture
+// (replaces `live rx --record`).
 import { zipSync } from "fflate";
 import type { Clip, Decoded } from "./types";
 
@@ -106,4 +107,68 @@ export async function pngZip(d: Decoded, scale: number, smooth: boolean, onProgr
   }
   // PNGs are already compressed: store only
   return new Blob([zipSync(files, { level: 0 }) as Uint8Array<ArrayBuffer>], { type: "application/zip" });
+}
+
+/**
+ * Open-ended recording of a live canvas (and optionally an audio node) until stop().
+ * `redraw` is called every animation frame so the capture stream keeps a steady
+ * frame rate even when new pictures arrive only a few times a second.
+ */
+export class LiveRecording {
+  private readonly rec: MediaRecorder;
+  private readonly parts: Blob[] = [];
+  private readonly stopped: Promise<void>;
+  private readonly stream: MediaStream;
+  private readonly dest: MediaStreamAudioDestinationNode | null = null;
+  private readonly t0 = performance.now();
+  private raf = 0;
+  readonly ext: string;
+  private readonly mime: string;
+
+  constructor(
+    canvas: HTMLCanvasElement,
+    redraw: () => void,
+    private readonly audio: { ctx: AudioContext; node: AudioNode } | null,
+  ) {
+    const fmt = recorderMime();
+    if (!fmt) throw new Error("this browser cannot record video (MediaRecorder unsupported)");
+    this.ext = fmt.ext;
+    this.mime = fmt.mime;
+    const tracks = canvas.captureStream(30).getVideoTracks();
+    if (audio) {
+      this.dest = audio.ctx.createMediaStreamDestination();
+      audio.node.connect(this.dest);
+      tracks.push(...this.dest.stream.getAudioTracks());
+    }
+    this.stream = new MediaStream(tracks);
+    this.rec = new MediaRecorder(this.stream, { mimeType: fmt.mime, videoBitsPerSecond: 8_000_000 });
+    this.rec.ondataavailable = (e) => e.data.size && this.parts.push(e.data);
+    this.stopped = new Promise<void>((r) => (this.rec.onstop = () => r()));
+    this.rec.start(1000);
+    const tick = () => {
+      redraw();
+      this.raf = requestAnimationFrame(tick);
+    };
+    this.raf = requestAnimationFrame(tick);
+  }
+
+  /** Seconds since the recording started. */
+  get seconds(): number {
+    return (performance.now() - this.t0) / 1000;
+  }
+
+  async stop(): Promise<Blob> {
+    cancelAnimationFrame(this.raf);
+    if (this.rec.state !== "inactive") this.rec.stop();
+    await this.stopped;
+    if (this.dest && this.audio) {
+      try {
+        this.audio.node.disconnect(this.dest);
+      } catch {
+        /* already disconnected */
+      }
+    }
+    this.stream.getTracks().forEach((t) => t.stop());
+    return new Blob(this.parts, { type: this.mime.split(";")[0] });
+  }
 }

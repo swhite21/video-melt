@@ -36,7 +36,9 @@ your browser. Nothing is uploaded.
    browser) or as PNG frames.
 4. **Live:** webcam → audio out and audio in → live picture, in real time.
    Use it to loop the signal through pedals or a tape deck. With *Internal
-   loopback* on you can try it without any hardware.
+   loopback* on you can try it without any hardware. **Record** saves the
+   received picture as a video file (MP4 or WebM), with the received audio
+   if you want it, until you press it again or stop receiving.
 
 The **Signal format** panel on the left (preset, Mono/Colour switch, Mono/Stereo
 audio switch, plus advanced overrides) is the same as the CLI's
@@ -60,8 +62,8 @@ pip install -e ".[live]"         # optional: sounddevice for the experimental li
 pytest                           # run the tests
 ```
 
-`ffmpeg` is optional. It is only needed for `decode --with-audio`, which muxes
-the audio into the output mp4.
+`ffmpeg` is optional. It is only needed for `--with-audio` (`decode` and
+`live rx --record`), which muxes the audio into the output mp4.
 
 ## Usage
 
@@ -119,12 +121,18 @@ Useful options:
 video-melt live devices                     # list audio devices
 video-melt live tx --source 0 --device 3    # webcam -> audio out (line out of your interface)
 video-melt live rx --device 3               # audio in -> decoded preview window (press q to quit)
+video-melt live rx --device 3 --record jam.mp4 --with-audio   # ...and record the picture (+ audio) as shown
 ```
 
 Stereo formats use two output and two input channels. Run `tx` and `rx` in two terminals to loop the signal through a pedal chain,
 a mixer, or a tape deck in monitor mode. The receiver re-decodes a rolling
 window of about 2.5 frames, so expect roughly one frame of latency. These
-modes need `sounddevice` and a desktop session (OpenCV windows). CI never runs them.
+modes need `sounddevice` and a desktop session (OpenCV windows). CI only runs `rx --record` against a
+fake audio device.
+
+`--record` writes the picture as it is shown, in real time, at `--out-fps` (default 12) and
+`--scale`. It is finished when you press q or Ctrl+C. With `--with-audio` the received audio is muxed in
+with `ffmpeg`. Without ffmpeg it is kept as a WAV next to the video.
 
 ## Round-tripping through a DAW or a cassette deck
 
