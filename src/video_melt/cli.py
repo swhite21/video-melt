@@ -122,7 +122,8 @@ def cmd_live(a: argparse.Namespace) -> int:
     if a.live_cmd == "tx":
         live.transmit(cfg, a.source, device=device, preview=not a.no_preview)
     else:
-        live.receive(cfg, device=device, smooth=a.smooth, channel=a.channel)
+        live.receive(cfg, device=device, scale=a.scale, smooth=a.smooth, channel=a.channel,
+                     record=a.record, record_fps=a.out_fps, with_audio=a.with_audio)
     return 0
 
 
@@ -172,6 +173,11 @@ def build_parser() -> argparse.ArgumentParser:
     rx.add_argument("--device", help="input device index or name")
     rx.add_argument("--channel", type=int, default=0, help="input channel (mono formats only)")
     rx.add_argument("--smooth", type=float, default=1.0)
+    rx.add_argument("--scale", type=int, default=8, help="preview and recording upscaling factor")
+    rx.add_argument("--record", metavar="OUT.mp4", help="also record the decoded picture, as shown, to this mp4")
+    rx.add_argument("--out-fps", type=float, default=12.0, help="frame rate of the --record video")
+    rx.add_argument("--with-audio", action="store_true",
+                    help="mux the received audio into the --record video (needs ffmpeg, else it is kept as a .wav)")
     _add_signal_args(rx)
     lsub.add_parser("devices", help="list audio devices")
     lv.set_defaults(func=cmd_live)

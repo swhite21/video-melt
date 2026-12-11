@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import shutil
 import subprocess
 import time
@@ -159,6 +160,76 @@ def upscale(frame: np.ndarray, scale: int, smooth: bool = False) -> np.ndarray:
     return img
 
 
+class VideoRecorder:
+    """Streams frames to an mp4 at a fixed output rate. Each frame added is held
+    until the next one, so the video runs on whatever clock the times come from
+    (the audio clock for `decode`, the wall clock for `live rx`).
+
+    If audio_path is given and ffmpeg is installed, close() muxes that audio in,
+    starting at audio_offset seconds into it.
+    """
+
+    def __init__(self, path: str | Path, *, fps: float = 12.0, scale: int = 8, smooth: bool = False,
+                 audio_path: str | Path | None = None, audio_offset: float = 0.0):
+        self.path = Path(path)
+        self.fps = fps
+        self.scale = scale
+        self.smooth = smooth
+        self.audio_path = audio_path
+        self.audio_offset = audio_offset
+        self.tmp = self.path.with_suffix(".noaudio.mp4") if audio_path else self.path
+        self.written = 0
+        self._writer = None
+        self._img: np.ndarray | None = None
+        self._src: np.ndarray | None = None
+
+    @property
+    def started(self) -> bool:
+        """True once a frame was added and the file is open."""
+        return self._writer is not None
+
+    def _fill(self, n: int) -> None:
+        while self.written < n:
+            self._writer.write(self._img)
+            self.written += 1
+
+    def add(self, frame: np.ndarray, t: float) -> None:
+        """Show `frame` from t seconds after the start (t never goes back)."""
+        import cv2
+
+        if self._writer is not None:
+            self._fill(math.ceil(t * self.fps - 1e-9))  # output frames before t keep the old frame
+        if frame is not self._src:
+            self._src = frame
+            self._img = upscale(frame, self.scale, self.smooth)
+        if self._writer is None:
+            h, w = self._img.shape[:2]
+            self._writer = cv2.VideoWriter(str(self.tmp), cv2.VideoWriter_fourcc(*"mp4v"), self.fps, (w, h),
+                                           isColor=self._img.ndim == 3)
+            if not self._writer.isOpened():
+                raise RuntimeError(f"could not open video writer for {self.tmp}")
+
+    def close(self, t_end: float) -> int:
+        """Hold the last frame until t_end, finish the file and mux the audio. Returns frames written."""
+        if self._writer is None:
+            raise ValueError("no frames to write")
+        self._fill(max(1, int(round(t_end * self.fps))))
+        self._writer.release()
+        self._writer = None
+        if self.audio_path:
+            if shutil.which("ffmpeg"):
+                subprocess.run(
+                    ["ffmpeg", "-y", "-loglevel", "error", "-i", str(self.tmp), "-ss", f"{self.audio_offset:.3f}",
+                     "-i", str(self.audio_path), "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+                     "-shortest", str(self.path)],
+                    check=True,
+                )
+                self.tmp.unlink(missing_ok=True)
+            else:
+                self.tmp.rename(self.path)
+        return self.written
+
+
 def write_video(
     path: str | Path,
     frames: list[np.ndarray],
@@ -176,41 +247,13 @@ def write_video(
     If audio_path is given and ffmpeg is installed, the (degraded) audio is
     muxed into the video.
     """
-    import cv2
-
     if not frames:
         raise ValueError("no frames to write")
-    path = Path(path)
-    h, w = frames[0].shape[:2]
-    size = (w * scale, h * scale)
     t0 = frame_times[0]
     end = total_duration if total_duration is not None else frame_times[-1] + (
         (frame_times[-1] - frame_times[0]) / max(1, len(frames) - 1) if len(frames) > 1 else 1.0
     )
-    n_out = max(1, int(round((end - t0) * out_fps)))
-    tmp = path.with_suffix(".noaudio.mp4") if audio_path else path
-    writer = cv2.VideoWriter(str(tmp), cv2.VideoWriter_fourcc(*"mp4v"), out_fps, size, isColor=frames[0].ndim == 3)
-    if not writer.isOpened():
-        raise RuntimeError(f"could not open video writer for {tmp}")
-    times = np.asarray(frame_times)
-    cache: dict[int, np.ndarray] = {}
-    for j in range(n_out):
-        t = t0 + j / out_fps
-        k = int(np.searchsorted(times, t, side="right") - 1)
-        k = max(0, min(k, len(frames) - 1))
-        if k not in cache:
-            cache.clear()
-            cache[k] = upscale(frames[k], scale, smooth)
-        writer.write(cache[k])
-    writer.release()
-    if audio_path:
-        if shutil.which("ffmpeg"):
-            subprocess.run(
-                ["ffmpeg", "-y", "-loglevel", "error", "-i", str(tmp), "-ss", f"{t0:.3f}", "-i", str(audio_path),
-                 "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(path)],
-                check=True,
-            )
-            tmp.unlink(missing_ok=True)
-        else:
-            tmp.rename(path)
-    return n_out
+    rec = VideoRecorder(path, fps=out_fps, scale=scale, smooth=smooth, audio_path=audio_path, audio_offset=t0)
+    for frame, t in zip(frames, frame_times):
+        rec.add(frame, t - t0)
+    return rec.close(end - t0)
